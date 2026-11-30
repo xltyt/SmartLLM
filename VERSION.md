@@ -1,0 +1,36 @@
+# Version
+
+| Date | Content |
+|------|------|
+| 2026-05-10 | Init |
+| 2026-05-12 | Init 3rd_party |
+| 2026-08-15 | add token encode |
+| 2026-08-15 | add token decode |
+| 2026-09-08 | add minja |
+| 2026-09-16 | load model; layers 0.1 |
+| 2026-09-18 | load qwen3 model |
+| 2026-09-21 | add embd &amp; input layer norm &amp; self attn |
+| 2026-09-22 | add decoder layer |
+| 2026-09-22 | add rotary embedding |
+| 2026-09-22 | add attention_mask &amp; model |
+| 2026-09-22 | add lm_head |
+| 2026-09-23 | add runner |
+| 2026-09-28 | add kv cache |
+| 2026-09-29 | libtorch openblas =&gt; intel mkl, performance exceeds transformers(eager) |
+| 2026-09-30 | use gpu |
+| 2026-10-08 | use gpu half |
+| 2026-10-14 | support 910b |
+| 2026-10-21 | 支持多个模型文件; 修改评测方法为teacher force, 以便处理翻转下的评测 |
+| 2026-10-21 | 增加warmup，decode拿掉了logits回cpu做eval，修复之前ttft没有sync导致的计算不准的问题 |
+| 2026-10-22 | 大幅加快Qwen3ForCausalLM的构造速度 |
+| 2026-11-10 | 部分融合操作 |
+| 2026-11-11 | 融合: 当前层mlp和下层input_layernorm |
+| 2026-11-11 | 融合: qkv融合的拷贝 |
+| 2026-11-23 | kv形状固定 |
+| 2026-11-23 | rope取消cpu-&gt;npu搬运 |
+| 2026-11-24 | decode支持graph |
+| 2026-11-24 | 增加model runner |
+| 2026-11-25 | 增加model engine和服务 |
+| 2026-11-26 | 增加profile |
+| 2026-11-27 | scatter_优化为npu_scatter_nd_update_ |
+| 2026-11-30 | qwen3计算层增加batch>1支持 |

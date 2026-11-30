@@ -10,6 +10,7 @@
 
 #define C10_USE_GLOG
 #include <torch/torch.h>
+#include <initializer_list>
 #include "layers/layer_norm.h"
 #include "kv_cache.h"
 
@@ -189,8 +190,16 @@ public:
     const std::vector<int64_t>& input_ids,
     int start_pos = 0
     );
+  // Rectangular [batch, sequence] IDs; every row shares start_pos.
+  torch::Tensor forward(
+    const std::vector<std::vector<int64_t>>& input_ids,
+    int start_pos = 0);
+  // Preserve existing forward({token}, ...) calls after adding the batch overload.
+  torch::Tensor forward(std::initializer_list<int64_t> input_ids, int start_pos = 0) {
+    return forward(std::vector<int64_t>(input_ids), start_pos);
+  }
 
-  // Static KV decode entry: ids [1,1], positions [1], both int64 on device.
+  // Static KV decode entry: ids [B,1], positions [B] or shared [1], int64 on device.
   // This does not capture/replay a graph; other capture preparation is separate.
   // Position values must be in [0, context_len); no host value reads occur.
   torch::Tensor forward_static_decode(
@@ -239,6 +248,15 @@ public:
     int logits_to_keep = 1,
     int start_pos = 0
     );
+  // Batch calls use an explicit vector<vector<int64_t>> with equal row lengths.
+  torch::Tensor forward(
+    const std::vector<std::vector<int64_t>>& input_ids,
+    int logits_to_keep = 1,
+    int start_pos = 0);
+  torch::Tensor forward(std::initializer_list<int64_t> input_ids,
+                        int logits_to_keep = 1, int start_pos = 0) {
+    return forward(std::vector<int64_t>(input_ids), logits_to_keep, start_pos);
+  }
 
 public:
   std::shared_ptr<Qwen3Model> model{nullptr};

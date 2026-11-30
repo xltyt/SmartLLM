@@ -41,7 +41,10 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update(
   if (layer_idx < 0 || layer_idx >= _num_layers) {
     throw std::out_of_range("KVCache: Invalid layer_idx: " + std::to_string(layer_idx));
   }
-  if (start_pos + seq_len > _max_seq_len) {
+  TORCH_CHECK(k_states.dim() == 4 && k_states.sizes() == v_states.sizes() &&
+              k_states.size(0) == batch_size() && k_states.size(1) == _k_cache[layer_idx].size(1) &&
+              k_states.size(3) == _k_cache[layer_idx].size(3), "KV update shape does not match cache");
+  if (start_pos < 0 || seq_len <= 0 || start_pos > _max_seq_len || seq_len > _max_seq_len - start_pos) {
     throw std::length_error("KVCache: overflow! max_seq_len: " + std::to_string(_max_seq_len) + ", required: " + std::to_string(start_pos + seq_len));
   }
 
@@ -85,9 +88,10 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update_static(
               "Invalid static KV context length");
   const auto& cache = _k_cache[layer_idx];
   const auto& positions = context.positions;
-  TORCH_CHECK(positions.defined() && positions.dim() == 1 && positions.numel() == 1 &&
+  TORCH_CHECK(positions.defined() && positions.dim() == 1 &&
+              (positions.numel() == 1 || positions.numel() == cache.size(0)) &&
               positions.scalar_type() == torch::kInt64 && positions.device() == cache.device(),
-              "Static KV position must be one int64 value on the cache device");
+              "Static KV positions must be int64 [B] or shared [1] on the cache device");
   TORCH_CHECK(k_states.dim() == 4 && k_states.sizes() == v_states.sizes() &&
               k_states.size(0) == cache.size(0) && k_states.size(1) == cache.size(1) &&
               k_states.size(2) == 1 && k_states.size(3) == cache.size(3) &&
@@ -99,7 +103,8 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update_static(
   // Use the allocated capacity as the row stride; context_len can be smaller.
   // Keep positions on device so graph replay can change the destination slot.
   const int64_t rows = cache.size(0) * cache.size(1);
-  auto indices = (torch::arange(rows, positions.options()) * cache.size(2) + positions).view({rows, 1});
+  auto row_positions = positions.view({-1, 1}).expand({cache.size(0), cache.size(1)}).reshape({rows});
+  auto indices = (torch::arange(rows, positions.options()) * cache.size(2) + row_positions).view({rows, 1});
   auto k_flat = _k_cache[layer_idx].view({-1, cache.size(3)});
   auto v_flat = _v_cache[layer_idx].view({-1, cache.size(3)});
   at_npu::native::custom_ops::npu_scatter_nd_update_(
@@ -113,7 +118,7 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update_static(
     v_states.reshape({rows, cache.size(3)})
     );
 #else
-  auto indices = positions.view({1,1,1,1}).expand(k_states.sizes()).contiguous();
+  auto indices = positions.view({-1,1,1,1}).expand(k_states.sizes()).contiguous();
   _k_cache[layer_idx].scatter_(2, indices, k_states);
   _v_cache[layer_idx].scatter_(2, indices, v_states);
 #endif

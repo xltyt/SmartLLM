@@ -119,8 +119,10 @@ inline std::pair<torch::Tensor, torch::Tensor> apply_rotary_pos_emb(
     }
 #else
     // cos, sin 形状通常为 [batch, 1, seq_len, head_dim] 或 [1, 1, seq_len, head_dim]
-    auto q_embed = (query * cos) + (rotate_half(query) * sin);
-    auto k_embed = (key * cos) + (rotate_half(key) * sin);
+    auto cos_view = cos.dim() == 3 ? cos.unsqueeze(1) : cos;
+    auto sin_view = sin.dim() == 3 ? sin.unsqueeze(1) : sin;
+    auto q_embed = (query * cos_view) + (rotate_half(query) * sin_view);
+    auto k_embed = (key * cos_view) + (rotate_half(key) * sin_view);
     return {q_embed, k_embed};
 #endif
 }
@@ -785,6 +787,34 @@ torch::Tensor Qwen3Model::forward(
   return forward_hidden(hidden_states, position_ids, start_pos, nullptr);
 }
 
+torch::Tensor Qwen3Model::forward(
+    const std::vector<std::vector<int64_t>>& input_ids, int start_pos) {
+  TORCH_CHECK(!input_ids.empty() && !input_ids.front().empty(), "Batch input must be nonempty");
+  const int64_t batch_size = input_ids.size();
+  const int64_t seq_len = input_ids.front().size();
+  TORCH_CHECK(start_pos >= 0, "Invalid start position");
+  TORCH_CHECK(_kv_cache == nullptr ||
+              (_kv_cache->batch_size() == batch_size && start_pos <= _kv_cache->capacity() &&
+               seq_len <= _kv_cache->capacity() - start_pos),
+              "Batch input must match KV batch size and capacity");
+  std::vector<int64_t> flat_ids;
+  flat_ids.reserve(batch_size * seq_len);
+  for (const auto& row : input_ids) {
+    TORCH_CHECK(static_cast<int64_t>(row.size()) == seq_len, "Batch input rows must have equal lengths");
+    for (int64_t id : row) {
+      TORCH_CHECK(id >= 0 && id < embed_tokens->weight.size(0), "Token is outside the vocabulary");
+      flat_ids.push_back(id);
+    }
+  }
+  const auto device = embed_tokens->weight.device();
+  auto ids = torch::tensor(flat_ids, torch::TensorOptions().dtype(torch::kInt64))
+    .view({batch_size, seq_len}).to(device);
+  auto hidden_states = embed_tokens->forward(ids);
+  auto positions = (torch::arange(seq_len, ids.options()) + start_pos)
+    .unsqueeze(0).expand({batch_size, seq_len});
+  return forward_hidden(hidden_states, positions, start_pos, nullptr);
+}
+
 torch::Tensor Qwen3Model::forward_static_decode(
     const torch::Tensor& input_ids, const DecodeContext& context) {
   torch::NoGradGuard no_grad;
@@ -792,16 +822,18 @@ torch::Tensor Qwen3Model::forward_static_decode(
 #if USE_GPU
   TORCH_CHECK(false, "Static decode supports CPU and NPU builds only");
 #endif
-  TORCH_CHECK(_kv_cache != nullptr && _kv_cache->batch_size() == 1, "Static decode needs a batch-one KV cache");
+  TORCH_CHECK(_kv_cache != nullptr, "Static decode needs a KV cache");
   TORCH_CHECK(context.context_len > 0 && context.context_len <= _kv_cache->capacity(), "Invalid decode context length");
-  TORCH_CHECK(input_ids.defined() && input_ids.dim() == 2 && input_ids.size(0) == 1 && input_ids.size(1) == 1 &&
+  TORCH_CHECK(input_ids.defined() && input_ids.dim() == 2 && input_ids.size(0) > 0 &&
+              input_ids.size(0) == _kv_cache->batch_size() && input_ids.size(1) == 1 &&
               input_ids.scalar_type() == torch::kInt64 && input_ids.device() == device,
-              "Static token input must be int64 [1,1] on the model device");
-  TORCH_CHECK(context.positions.defined() && context.positions.dim() == 1 && context.positions.numel() == 1 &&
+              "Static token input must be int64 [B,1] matching the KV batch on the model device");
+  TORCH_CHECK(context.positions.defined() && context.positions.dim() == 1 &&
+              (context.positions.numel() == 1 || context.positions.numel() == input_ids.size(0)) &&
               context.positions.scalar_type() == torch::kInt64 && context.positions.device() == device,
-              "Static position must be int64 [1] on the model device");
+              "Static positions must be int64 [B] or shared [1] on the model device");
   auto hidden_states = this->embed_tokens->forward(input_ids);
-  return forward_hidden(hidden_states, context.positions.view({1,1}), 0, &context);
+  return forward_hidden(hidden_states, context.positions.view({-1,1}), 0, &context);
 }
 
 torch::Tensor Qwen3Model::forward_hidden(
@@ -821,10 +853,14 @@ torch::Tensor Qwen3Model::forward_hidden(
   if (decode_context != nullptr) {
     // Future cache slots may contain another request's data: always mask them.
     auto slots = torch::arange(decode_context->context_len, position_ids.options());
-    attention_mask = slots.view({1,1,1,-1}).gt(decode_context->positions.view({1,1,1,1}));
+    attention_mask = slots.view({1,1,1,-1}).gt(decode_context->positions.view({-1,1,1,1}));
   }
   else if (!is_decode) {
     attention_mask = make_causal_mask(hidden_states.size(1), hidden_states.scalar_type(), hidden_states.device());
+    if (_kv_cache != nullptr && start_pos > 0) {
+      auto prefix = torch::zeros({1, 1, hidden_states.size(1), start_pos}, attention_mask->options());
+      attention_mask = torch::cat({prefix, *attention_mask}, -1);
+    }
   }
   
   //time_start = mycommon::getMilliTime();
@@ -954,5 +990,16 @@ torch::Tensor Qwen3ForCausalLM::forward(
   return this->lm_head(target_states);
 }
 
+
+torch::Tensor Qwen3ForCausalLM::forward(
+    const std::vector<std::vector<int64_t>>& input_ids, int logits_to_keep, int start_pos) {
+  torch::NoGradGuard no_grad;
+  auto hidden_states = model->forward(input_ids, start_pos);
+  const int64_t seq_len = hidden_states.size(1);
+  if (logits_to_keep > 0 && logits_to_keep < seq_len) {
+    hidden_states = hidden_states.slice(1, seq_len - logits_to_keep, seq_len);
+  }
+  return lm_head(hidden_states);
+}
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

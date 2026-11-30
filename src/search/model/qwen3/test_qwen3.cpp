@@ -919,6 +919,171 @@ TEST_F(Qwen3StaticDecode, MatchesEagerAcrossPositionsAndStaleCacheTail) {
   EXPECT_EQ(frequency_address, model.named_buffers()["model.rotary_emb.inv_freq"].data_ptr());
 }
 
+TEST_F(Qwen3StaticDecode, IndependentBatchPositions) {
+  torch::NoGradGuard no_grad;
+  KVCache cache(1, 2, 3, 8, 16, torch::kBFloat16, device);
+  auto options = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  auto key = torch::arange(48, options).view({2, 3, 1, 8}) + 1;
+  auto value = key + 50;
+  auto positions = torch::tensor({1, 6}, torch::TensorOptions().dtype(torch::kInt64).device(device));
+  auto actual = cache.update_static(0, key, value, DecodeContext{positions, 16});
+  for (int b = 0; b < 2; ++b) {
+    int position = b == 0 ? 1 : 6;
+    EXPECT_TRUE(torch::equal(actual.first[b].select(1, position), key[b].squeeze(1)));
+    EXPECT_TRUE(torch::equal(actual.second[b].select(1, position), value[b].squeeze(1)));
+    EXPECT_EQ(actual.first[b].select(1, b == 0 ? 6 : 1).abs().sum().item<float>(), 0);
+  }
+}
+
+class Qwen3Batch : public Qwen3StaticDecode {
+protected:
+  void SetUp() override {
+    torch::NoGradGuard no_grad;
+    torch::manual_seed(177);
+    single_cache = std::make_unique<KVCache>(2, 1, 2, 16, 32, torch::kBFloat16, device);
+    batch_cache = std::make_unique<KVCache>(2, 2, 2, 16, 32, torch::kBFloat16, device);
+    single = std::make_unique<Qwen3ForCausalLM>(64, 32, 2, 4, 2, 16, 64, 1e-6f, single_cache.get());
+    batch = std::make_unique<Qwen3ForCausalLM>(64, 32, 2, 4, 2, 16, 64, 1e-6f, batch_cache.get());
+    for (auto& parameter : single->named_parameters()) {
+      if (parameter.key().find("norm") != std::string::npos) {
+        parameter.value().fill_(1);
+      }
+      else {
+        parameter.value().normal_(0, .05);
+      }
+    }
+    auto weights = single->named_parameters();
+    for (auto& parameter : batch->named_parameters()) {
+      parameter.value().copy_(weights[parameter.key()]);
+    }
+    for (auto* model : {single.get(), batch.get()}) {
+      model->eval();
+      model->to(device);
+      model->to(torch::kBFloat16);
+      model->prepare_fused_weights();
+    }
+  }
+
+  void ExpectClose(const torch::Tensor& actual, const torch::Tensor& expected) {
+    ASSERT_EQ(actual.sizes(), expected.sizes());
+    auto a = actual.to(torch::kCPU).to(torch::kFloat32);
+    auto b = expected.to(torch::kCPU).to(torch::kFloat32);
+    EXPECT_TRUE(torch::allclose(a, b, 1e-2, 1e-3))
+      << "max_abs_error=" << (a - b).abs().max().item<float>();
+  }
+
+  std::unique_ptr<KVCache> single_cache;
+  std::unique_ptr<KVCache> batch_cache;
+  std::unique_ptr<Qwen3ForCausalLM> single;
+  std::unique_ptr<Qwen3ForCausalLM> batch;
+};
+
+TEST_F(Qwen3Batch, ForwardMatchesIndividualRowsAndRowOrder) {
+  std::vector<std::vector<int64_t>> prompts{{1, 4, 9}, {2, 6, 11}};
+  for (int order = 0; order < 2; ++order) {
+    for (int keep : {0, 1, 2}) {
+      batch_cache->reset();
+      auto actual = batch->forward(prompts, keep);
+      ASSERT_EQ(actual.size(0), 2);
+      ASSERT_EQ(actual.size(1), keep == 0 ? 3 : keep);
+      ASSERT_EQ(actual.size(2), 64);
+      for (int b = 0; b < 2; ++b) {
+        single_cache->reset();
+        ExpectClose(actual.narrow(0, b, 1), single->forward(prompts[b], keep));
+      }
+    }
+    std::swap(prompts[0], prompts[1]);
+  }
+  single_cache->reset();
+  auto legacy = single->forward({1, 4, 9});
+  single_cache->reset();
+  ExpectClose(single->forward(std::vector<std::vector<int64_t>>{{1, 4, 9}}), legacy);
+}
+
+TEST_F(Qwen3Batch, CachedChunkMatchesFullPrefill) {
+  const std::vector<std::vector<int64_t>> prompts{{1, 4, 9, 12}, {2, 6, 11, 15}};
+  auto expected = batch->forward(prompts, 0).slice(1, 2, 4).clone();
+  batch_cache->reset();
+  (void)batch->forward(std::vector<std::vector<int64_t>>{{1, 4}, {2, 6}});
+  auto actual = batch->forward(std::vector<std::vector<int64_t>>{{9, 12}, {11, 15}}, 0, 2);
+  ExpectClose(actual, expected);
+}
+
+TEST_F(Qwen3Batch, TeacherForcingWithIndependentPositionsAndStaleTail) {
+  const std::vector<std::vector<int64_t>> prompts{{1, 4, 9, 12, 17}, {2, 6, 11, 15, 23}};
+  std::vector<torch::Tensor> expected[2];
+  for (int b = 0; b < 2; ++b) {
+    single_cache->reset();
+    const int length = b == 0 ? 3 : 5;
+    (void)single->forward(std::vector<int64_t>(prompts[b].begin(), prompts[b].begin() + length));
+    for (int step = 0; step < 6; ++step) {
+      const int64_t teacher_token = (step * 7 + b * 13 + 3) % 64;
+      expected[b].push_back(single->forward({teacher_token}, 1, length + step).clone());
+    }
+  }
+  auto options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+  for (int run = 0; run < 2; ++run) {
+    // The second pass retains nonzero KV from the previous pass. Row A also
+    // has two prefilled future positions that must be masked from its decode.
+    (void)batch->forward(prompts);
+    for (int step = 0; step < 6; ++step) {
+      auto ids = torch::tensor({(step * 7 + 3) % 64, (step * 7 + 16) % 64}, options).view({2, 1});
+      auto positions = torch::tensor({3 + step, 5 + step}, options);
+      auto actual = batch->forward_static_decode(ids, DecodeContext{positions, 32});
+      for (int b = 0; b < 2; ++b) {
+        SCOPED_TRACE("run=" + std::to_string(run) + " row=" + std::to_string(b) + " step=" + std::to_string(step));
+        ExpectClose(actual.narrow(0, b, 1), expected[b][step]);
+      }
+    }
+  }
+}
+
+TEST_F(Qwen3Batch, GreedyGenerationMatchesIndividualRows) {
+  const std::vector<std::vector<int64_t>> prompts{{1, 4, 9}, {2, 6, 11}};
+  std::vector<int64_t> expected[2];
+  for (int b = 0; b < 2; ++b) {
+    single_cache->reset();
+    auto logits = single->forward(prompts[b]);
+    for (int step = 0; step < 6; ++step) {
+      auto token = greedy_token_id(logits);
+      expected[b].push_back(token);
+      if (step < 5) {
+        logits = single->forward({token}, 1, 3 + step);
+      }
+    }
+  }
+  auto logits = batch->forward(prompts);
+  auto options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+  for (int step = 0; step < 6; ++step) {
+    auto ids = torch::argmax(logits, -1);
+    auto host_ids = ids.to(torch::kCPU);
+    for (int b = 0; b < 2; ++b) {
+      EXPECT_EQ(host_ids[b][0].item<int64_t>(), expected[b][step]) << "row=" << b << " step=" << step;
+    }
+    if (step < 5) {
+      auto positions = torch::full({2}, 3 + step, options);
+      logits = batch->forward_static_decode(ids, DecodeContext{positions, 32});
+    }
+  }
+}
+
+TEST_F(Qwen3Batch, RejectsInvalidBatchShapes) {
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{}), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{}, {}}), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {2, 3}}), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}}), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {64}}), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {-1}}), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {2}}, 1, 32), c10::Error);
+  auto options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+  auto ids = torch::zeros({2, 1}, options);
+  DecodeContext context{torch::zeros({2}, options), 32};
+  EXPECT_THROW(batch->forward_static_decode(torch::zeros({2, 2}, options), context), c10::Error);
+  EXPECT_THROW(batch->forward_static_decode(torch::zeros({1, 1}, options), context), c10::Error);
+  EXPECT_THROW(batch->forward_static_decode(ids, DecodeContext{torch::zeros({3}, options), 32}), c10::Error);
+  EXPECT_THROW(batch->forward_static_decode(ids, DecodeContext{torch::zeros({2, 1}, options), 32}), c10::Error);
+}
+
 #endif
 
 int main(int argc, char *argv[]) {
