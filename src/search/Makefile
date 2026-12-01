@@ -60,7 +60,7 @@ else
     TORCH_LIB += -L$(CANN_HOME)/lib64 -lascendcl -lmsprofiler
     TORCH_INCLUDE = -I$(THIRD_DIR)/torch/cpu/include
     TORCH_INCLUDE += -I$(THIRD_DIR)/torch/cpu/include/torch/csrc/api/include/
-    TORCH_INCLUDE += -I$(TORCH_ROOT)/include/third_party/acl/inc
+    # Use ACL headers from the same CANN installation as the linked libraries.
     TORCH_INCLUDE += -I$(CANN_HOME)/include
   else
     TORCH_ROOT = $(THIRD_DIR)/torch/cpu
@@ -129,6 +129,9 @@ ifeq ($(MODE),gpu)
   CFLAGS += -DUSE_GPU=1 -DMY_CUDA_VERSION=\"$(CUDA_VERSION)\" -DGLIBCXX_USE_CXX11_ABI=1
 endif
 ifeq ($(MODE),npu)
+  # torch_npu also includes bundled ACL files by explicit relative paths.
+  # Load CANN's declarations first so their shared include guards prevent mixing.
+  CFLAGS += -include $(CANN_HOME)/include/acl/acl.h
   CFLAGS += -DUSE_NPU=1 -DMY_CANN_VERSION=\"$(CANN_VERSION)\" -DGLIBCXX_USE_CXX11_ABI=1
 endif
 CFLAGS    += -O2 -g -std=c++17 -fopenmp -static-libstdc++ -static-libgcc

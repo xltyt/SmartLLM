@@ -11,12 +11,34 @@
 #include <acl/acl.h>
 #include <acl/acl_prof.h>
 #include <filesystem>
+#include <csignal>
 #elif USE_GPU
 #include <torch/cuda.h>
 #endif
 
 #if USE_NPU
-static aclprofConfig* init_profile(const std::string& profile_dir, std::string& session_dir) {
+// CANN before 9.1.0-beta.2 repeatedly saves its own SIGINT handler in ProfStart;
+// SIGINT then recurses into that handler and crashes. Init also installs a
+// handler that finalizes profiling in signal context. On old runtimes, preserve
+// the service's full sigaction around Init/Start and let Engine clean up.
+// Fixed in 9.1.0-beta.2 and the 9.1.0 stable release:
+// https://gitcode.com/cann/runtime/blob/v9.1.0-beta.2/src/dfx/msprof/collector/dvvp/profimpl/adapter/src/msprofiler_acl_api.cpp
+static bool needs_profile_signal_workaround() {
+  char package[] = "runtime";
+  int32_t version = 0;
+  const auto ret = aclsysGetVersionNum(package, &version);
+  TORCH_CHECK(ret == ACL_SUCCESS, "aclsysGetVersionNum(runtime) failed: ", ret);
+  // Package version = major * 10000000 + minor * 100000 + patch * 1000.
+  // beta.N subtracts 200 and adds N: 9.1.0-beta.2 = 90099802.
+  // aclrtGetVersion reports the ACL interface version, not the CANN package.
+  return version < 90099802;
+}
+
+static aclprofConfig* init_profile(
+  const std::string& profile_dir,
+  std::string& session_dir,
+  bool preserve_sigint
+  ) {
   std::filesystem::create_directories(profile_dir);
   // Each collection owns a directory, so export cannot touch earlier sessions.
   auto pattern = (std::filesystem::absolute(profile_dir) / "session-XXXXXX").string();
@@ -25,7 +47,16 @@ static aclprofConfig* init_profile(const std::string& profile_dir, std::string& 
   int32_t device_id = 0;
   auto ret = aclrtGetDevice(&device_id);
   TORCH_CHECK(ret == ACL_SUCCESS, "aclrtGetDevice failed: ", ret);
-  ret = aclprofInit(session_dir.c_str(), session_dir.size());
+  if (preserve_sigint) {
+    struct sigaction saved{};
+    TORCH_CHECK(sigaction(SIGINT, nullptr, &saved) == 0, "Cannot save SIGINT handler");
+    ret = aclprofInit(session_dir.c_str(), session_dir.size());
+    // Restore before checking the API result, including failure.
+    TORCH_CHECK(sigaction(SIGINT, &saved, nullptr) == 0, "Cannot restore SIGINT handler");
+  }
+  else {
+    ret = aclprofInit(session_dir.c_str(), session_dir.size());
+  }
   TORCH_CHECK(ret == ACL_SUCCESS, "aclprofInit failed: ", ret);
   uint32_t devices[] = {static_cast<uint32_t>(device_id)};
   auto* config = aclprofCreateConfig(devices, 1, ACL_AICORE_NONE, nullptr,
@@ -196,6 +227,7 @@ void Engine::run(
 #if USE_NPU
   aclprofConfig* profile_config = nullptr;
   bool profiling = false;
+  bool preserve_profile_sigint = false;
   std::string session_dir;
 #endif
   try {
@@ -207,7 +239,8 @@ void Engine::run(
     initialized = true;
     // Profiling must be initialized before model loading and graph capture.
     if (!profile_dir.empty()) {
-      profile_config = init_profile(profile_dir, session_dir);
+      preserve_profile_sigint = needs_profile_signal_workaround();
+      profile_config = init_profile(profile_dir, session_dir, preserve_profile_sigint);
     }
     const auto dtype = torch::kBFloat16;
 #else
@@ -263,9 +296,23 @@ void Engine::run(
           }
           torch::npu::synchronize();
           if (start && !profile_config) {
-            profile_config = init_profile(profile_dir, session_dir);
+            profile_config = init_profile(profile_dir, session_dir, preserve_profile_sigint);
           }
-          const auto ret = start ? aclprofStart(profile_config) : aclprofStop(profile_config);
+          aclError ret;
+          if (start) {
+            if (preserve_profile_sigint) {
+              struct sigaction saved{};
+              TORCH_CHECK(sigaction(SIGINT, nullptr, &saved) == 0, "Cannot save SIGINT handler");
+              ret = aclprofStart(profile_config);
+              TORCH_CHECK(sigaction(SIGINT, &saved, nullptr) == 0, "Cannot restore SIGINT handler");
+            }
+            else {
+              ret = aclprofStart(profile_config);
+            }
+          }
+          else {
+            ret = aclprofStop(profile_config);
+          }
           TORCH_CHECK(ret == ACL_SUCCESS, start ? "aclprofStart failed: " : "aclprofStop failed: ", ret);
           profiling = start;
           if (!start) {
