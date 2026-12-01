@@ -1,8 +1,11 @@
 #include "engine.h"
 #include "runner.h"
 #include "token/qwen_token.h"
+#include <timer.h>
 #include <stdexcept>
 #include <cstdlib>
+#include <chrono>
+#include <iomanip>
 #if USE_NPU
 #include <torch_npu/torch_npu.h>
 #include <acl/acl.h>
@@ -91,8 +94,14 @@ Engine::Engine(
     );
   try {
     initialized.get();
+    _stats_thread = std::thread(&Engine::log_stats, this, max_seq_len);
   }
   catch (...) {
+    {
+      std::lock_guard<std::mutex> lock(_mutex);
+      _stopping = true;
+    }
+    _condition.notify_one();
     _thread.join();
     throw;
   }
@@ -104,7 +113,9 @@ Engine::~Engine() {
     _stopping = true;
   }
   _condition.notify_one();
+  _stats_condition.notify_one();
   _thread.join();
+  _stats_thread.join();
 }
 
 void Engine::generate(const Request& request, CompletionCallback on_done, TokenCallback on_token) {
@@ -139,8 +150,38 @@ void Engine::submit(const std::shared_ptr<Job>& job) {
       throw std::runtime_error("Engine is stopping");
     }
     _jobs.push(job);
+    if (job->type == Job::Type::Generate) {
+      ++_stats.waiting;
+      _stats.had_request = true;
+    }
   }
   _condition.notify_one();
+}
+
+void Engine::log_stats(int max_seq_len) {
+  auto previous = mycommon::getMilliTime();
+  std::unique_lock<std::mutex> lock(_mutex);
+  while (!_stats_condition.wait_for(lock, std::chrono::seconds(5), [this] { return _stopping; })) {
+    const auto now = mycommon::getMilliTime();
+    // getMilliTime uses wall time; avoid unsigned underflow if the clock moves back.
+    const double seconds = now > previous ? (now - previous) / 1000.0 : 5.0;
+    previous = now;
+    const Stats stats = _stats;
+    _stats.prompt_tokens = 0;
+    _stats.generation_tokens = 0;
+    _stats.had_request = false;
+    lock.unlock();
+    if (stats.had_request || stats.running || stats.waiting) {
+      // This is active-request KV usage, not allocated device memory usage.
+      LOG(INFO) << std::fixed << std::setprecision(1)
+                << "Engine stats: Avg prompt throughput: " << stats.prompt_tokens / seconds << " tokens/s, "
+                << "Avg generation throughput: " << stats.generation_tokens / seconds << " tokens/s, "
+                << "Running: " << stats.running << " reqs, Waiting: " << stats.waiting << " reqs, "
+                << "Active KV: " << stats.kv_tokens << "/" << max_seq_len << " tokens ("
+                << 100.0 * stats.kv_tokens / max_seq_len << "%)";
+    }
+    lock.lock();
+  }
 }
 
 void Engine::run(
@@ -199,6 +240,11 @@ void Engine::run(
         }
         job = _jobs.front();
         _jobs.pop();
+        if (job->type == Job::Type::Generate) {
+          --_stats.waiting;
+          ++_stats.running;
+          _stats.kv_tokens = 0;
+        }
       }
       Result result;
       std::exception_ptr error;
@@ -237,6 +283,12 @@ void Engine::run(
       }
       catch (...) {
         error = std::current_exception();
+      }
+      if (job->type == Job::Type::Generate) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        --_stats.running;
+        _stats.kv_tokens = 0;
+        _stats.had_request = true;
       }
       // Response handling must not terminate inference or complete a job twice.
       try {
@@ -311,6 +363,15 @@ Engine::Result Engine::generate(
   for (int step = 0; step < request.max_tokens; ++step) {
     int64_t token = torch::argmax(logits.reshape({-1})).item<int64_t>();
     ++result.completion_tokens;
+    {
+      std::lock_guard<std::mutex> lock(_mutex);
+      if (step == 0) {
+        _stats.prompt_tokens += ids.size();
+      }
+      ++_stats.generation_tokens;
+      // argmax().item() above has waited for this token's model computation.
+      _stats.kv_tokens = ids.size() + step;
+    }
     if (!request.ignore_eos && (token == 151643 || token == 151645)) {
       result.finish_reason = "stop";
       break;

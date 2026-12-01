@@ -2,6 +2,7 @@
 #define SMARTLLM_ENGINE_H
 
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <exception>
 #include <future>
@@ -59,6 +60,7 @@ private:
     CompletionCallback on_done;
   };
   void submit(const std::shared_ptr<Job>& job);
+  void log_stats(int max_seq_len);
   void run(
     std::string model_path,
     std::string device,
@@ -73,11 +75,23 @@ private:
     const Job& job
     );
 
+  // Guarded by _mutex. Token counters cover the current logging interval.
+  struct Stats {
+    uint64_t prompt_tokens = 0;
+    uint64_t generation_tokens = 0;
+    size_t running = 0;
+    size_t waiting = 0;
+    int64_t kv_tokens = 0;
+    bool had_request = false;
+  };
+  Stats _stats;
   std::mutex _mutex;
   std::condition_variable _condition;
+  std::condition_variable _stats_condition;
   std::queue<std::shared_ptr<Job>> _jobs;
   bool _stopping = false;
   std::thread _thread;
+  std::thread _stats_thread;
 };
 
 #endif
