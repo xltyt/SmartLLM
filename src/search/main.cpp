@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2025 All Rights Reserved
- * Last modified: 2026.07.20 15:52:37
+ * Last modified: 2026.12.01 15:48:59
  *
 \****************************************************/
 
@@ -16,8 +16,14 @@
 #include "engine.h"
 #include <atomic>
 #include <ctime>
+#include <csignal>
+#include <memory>
 
 #define APP_VERSION "0.1"
+
+static void HandleQuitSignal(int) {
+  // brpc sets the quit flag before calling this handler. Do not chain to CANN.
+}
 
 int GetUriQueryInt(const brpc::URI& uri, const std::string&key, int default_val) {
   const std::string *param_val = uri.GetQuery(key);
@@ -42,7 +48,11 @@ std::string GetUriQueryString(const brpc::URI& uri, const std::string&key, const
   return std::string(NULL == param_val ? default_val : param_val->c_str());
 }
 
-std::string GenRespBody(int _status, const std::string& _error, const std::string& _data = "") {
+std::string GenRespBody(
+  int _status,
+  const std::string& _error,
+  const std::string& _data = ""
+  ) {
   rapidjson::Document doc_result;
   rapidjson::Document::AllocatorType& allocator_result = doc_result.GetAllocator();
   rapidjson::Value json_val_result(rapidjson::kObjectType);
@@ -59,8 +69,12 @@ std::string GenRespBody(int _status, const std::string& _error, const std::strin
   return sb.GetString();
 }
 
-static std::string CompletionJson(const std::string& id, uint64_t created,
-                                  const std::string& text, const Engine::Result* result) {
+static std::string CompletionJson(
+  const std::string& id,
+  uint64_t created,
+  const std::string& text,
+  const Engine::Result* result
+  ) {
   rapidjson::Document doc_result;
   auto& allocator_result = doc_result.GetAllocator();
   rapidjson::Value root(rapidjson::kObjectType), choice(rapidjson::kObjectType);
@@ -93,7 +107,10 @@ static std::string CompletionJson(const std::string& id, uint64_t created,
   return std::string(buffer.GetString(), buffer.GetSize());
 }
 
-static std::string CompletionError(const std::string& message, bool invalid) {
+static std::string CompletionError(
+  const std::string& message,
+  bool invalid
+  ) {
   rapidjson::Document doc_result;
   auto& allocator_result = doc_result.GetAllocator();
   rapidjson::Value root(rapidjson::kObjectType), error(rapidjson::kObjectType);
@@ -107,6 +124,84 @@ static std::string CompletionError(const std::string& message, bool invalid) {
   root.Accept(writer);
   return std::string(buffer.GetString(), buffer.GetSize());
 }
+
+// HTTP state stays in the network layer. Engine callbacks only capture its owner.
+struct HttpResponseContext {
+  explicit HttpResponseContext(brpc::Controller* controller) :
+    cntl(controller) {
+  }
+
+  brpc::Controller* cntl;
+  brpc::ClosureGuard done;
+  butil::intrusive_ptr<brpc::ProgressiveAttachment> attachment;
+  bool completion = false;
+  bool stream = false;
+  std::string id;
+  uint64_t created = 0;
+
+  void Reply() {
+    auto* closure = done.release();
+    cntl = nullptr;  // Controller may be destroyed by Run().
+    if (closure) {
+      closure->Run();
+    }
+  }
+
+  void StartStream() {
+    if (!attachment) {
+      cntl->http_response().set_content_type("text/event-stream");
+      cntl->http_response().SetHeader("Cache-Control", "no-cache");
+      attachment = cntl->CreateProgressiveAttachment();
+      Reply();  // Send headers once; subsequent writes only use attachment.
+    }
+  }
+
+  bool OnToken(const std::string& text) {
+    StartStream();
+    const std::string chunk = "data: " + CompletionJson(id, created, text, nullptr) + "\n\n";
+    return attachment->Write(chunk.data(), chunk.size()) == 0;
+  }
+
+  void OnError(const std::string& message, bool invalid) {
+    const std::string body = completion ? CompletionError(message, invalid) : GenRespBody(-1, message);
+    if (attachment) {
+      const std::string chunk = "data: " + body + "\n\ndata: [DONE]\n\n";
+      attachment->Write(chunk.data(), chunk.size());
+    }
+    else {
+      cntl->http_response().set_status_code(invalid ? 400 : 500);
+      cntl->response_attachment().append(body);
+    }
+  }
+
+  void OnDone(const Engine::Result& result, std::exception_ptr error) {
+    try {
+      if (error) {
+        std::rethrow_exception(error);
+      }
+      if (!completion) {
+        cntl->response_attachment().append(GenRespBody(0, "", result.profile_dir));
+      }
+      else if (stream) {
+        if (result.finish_reason != "cancelled") {
+          StartStream();  // Also handles EOS before any text was emitted.
+          const std::string last = "data: " + CompletionJson(id, created, "", &result) + "\n\ndata: [DONE]\n\n";
+          attachment->Write(last.data(), last.size());
+        }
+      }
+      else {
+        cntl->response_attachment().append(CompletionJson(id, created, result.text, &result));
+      }
+    }
+    catch (const std::exception& error) {
+      OnError(error.what(), dynamic_cast<const std::invalid_argument*>(&error) != nullptr);
+    }
+    catch (...) {
+      OnError("Unknown engine error", false);
+    }
+    Reply();
+  }
+};
 
 static void Daemonize() {
   if (fork() > 0) {
@@ -191,50 +286,27 @@ public:
       static std::atomic<uint64_t> sequence{0};
       const uint64_t created = time(NULL);
       const std::string id = "cmpl-" + std::to_string(created) + "-" + std::to_string(++sequence);
-      butil::intrusive_ptr<brpc::ProgressiveAttachment> attachment;
+      auto response = std::make_shared<HttpResponseContext>(cntl);
+      response->completion = true;
+      response->stream = stream;
+      response->id = id;
+      response->created = created;
+      // Transfer done before enqueue: the engine may finish before generate returns.
+      response->done.reset(done_guard.release());
       try {
         Engine::TokenCallback on_token;
         if (stream) {
-          on_token = [&](const std::string& text) {
-            if (!attachment) {
-              cntl->http_response().set_content_type("text/event-stream");
-              cntl->http_response().SetHeader("Cache-Control", "no-cache");
-              attachment = cntl->CreateProgressiveAttachment();
-              done_guard.release()->Run();
-              // Controller belongs to brpc after done; only use attachment.
-            }
-            const std::string chunk = "data: " + CompletionJson(id, created, text, nullptr) + "\n\n";
-            return attachment->Write(chunk.data(), chunk.size()) == 0;
+          on_token = [response](const std::string& text) {
+            return response->OnToken(text);
           };
         }
-        auto result = _engine.generate(request, on_token);
-        if (stream) {
-          if (result.finish_reason != "cancelled") {
-            if (!attachment) {  // EOS can arrive before any text is emitted.
-              cntl->http_response().set_content_type("text/event-stream");
-              cntl->http_response().SetHeader("Cache-Control", "no-cache");
-              attachment = cntl->CreateProgressiveAttachment();
-              done_guard.release()->Run();
-            }
-            const std::string last = "data: " + CompletionJson(id, created, "", &result) + "\n\ndata: [DONE]\n\n";
-            attachment->Write(last.data(), last.size());
-          }
-        }
-        else {
-          cntl->response_attachment().append(CompletionJson(id, created, result.text, &result));
-        }
+        _engine.generate(request,
+          [response](const Engine::Result& result, std::exception_ptr error) {
+            response->OnDone(result, error);
+          }, std::move(on_token));
       }
-      catch (const std::exception& error) {
-        const bool invalid = dynamic_cast<const std::invalid_argument*>(&error) != nullptr;
-        const std::string body = CompletionError(error.what(), invalid);
-        if (attachment) {
-          const std::string chunk = "data: " + body + "\n\ndata: [DONE]\n\n";
-          attachment->Write(chunk.data(), chunk.size());
-        }
-        else {
-          cntl->http_response().set_status_code(invalid ? 400 : 500);
-          cntl->response_attachment().append(body);
-        }
+      catch (...) {
+        response->OnDone(Engine::Result{}, std::current_exception());
       }
       return;
     }
@@ -244,23 +316,21 @@ public:
         cntl->response_attachment().append(GenRespBody(-1, "POST required"));
         return;
       }
+      auto response = std::make_shared<HttpResponseContext>(cntl);
+      response->done.reset(done_guard.release());
       try {
-        std::string directory = FLAGS_profile_dir;
+        auto on_done = [response](const Engine::Result& result, std::exception_ptr error) {
+          response->OnDone(result, error);
+        };
         if ("start_profile" == unresolved_path) {
-          _engine.start_profile();
+          _engine.start_profile(std::move(on_done));
         }
         else {
-          directory = _engine.stop_profile();
+          _engine.stop_profile(std::move(on_done));
         }
-        cntl->response_attachment().append(GenRespBody(0, "", directory));
       }
-      catch (const std::invalid_argument& error) {
-        cntl->http_response().set_status_code(400);
-        cntl->response_attachment().append(GenRespBody(-1, error.what()));
-      }
-      catch (const std::exception& error) {
-        cntl->http_response().set_status_code(500);
-        cntl->response_attachment().append(GenRespBody(-1, error.what()));
+      catch (...) {
+        response->OnDone(Engine::Result{}, std::current_exception());
       }
       return;
     }
@@ -338,8 +408,13 @@ int main(int argc, char *argv[]) {
   }
   std::unique_ptr<Engine> engine;
   try {
-    engine = std::make_unique<Engine>(FLAGS_model_path, FLAGS_device,
-                                         FLAGS_max_seq_len, FLAGS_decode_graph, FLAGS_profile_dir);
+    engine = std::make_unique<Engine>(
+      FLAGS_model_path,
+      FLAGS_device,
+      FLAGS_max_seq_len,
+      FLAGS_decode_graph,
+      FLAGS_profile_dir
+      );
   }
   catch (const std::exception& error) {
     LOG(ERROR) << "Engine startup failed: " << error.what();
@@ -370,8 +445,20 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
-  // Wait until Ctrl-C is pressed, then Stop() and Join() the server.
+  // Replace CANN handlers after engine initialization, before brpc saves them.
+  // Profiling can replace SIGINT again; its signal conflict is handled separately.
+  gflags::SetCommandLineOption("graceful_quit_on_sigterm", "true");
+  if (std::signal(SIGINT, HandleQuitSignal) == SIG_ERR ||
+      std::signal(SIGTERM, HandleQuitSignal) == SIG_ERR) {
+    LOG(ERROR) << "Fail to install shutdown signal handlers";
+    return 1;
+  }
+
+  // Wait for SIGINT/SIGTERM, then Stop() and Join() the server.
   server.RunUntilAskedToQuit();
+  // Streaming headers can finish an RPC while generation is still in flight.
+  // Drain engine callbacks before destroying the server and its attachments.
+  engine.reset();
   LOG(INFO) << "Shutdown";
 
   LOG(INFO) << "Exit...";

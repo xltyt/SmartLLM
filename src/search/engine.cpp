@@ -107,27 +107,32 @@ Engine::~Engine() {
   _thread.join();
 }
 
-Engine::Result Engine::generate(const Request& request, TokenCallback on_token) {
+void Engine::generate(const Request& request, CompletionCallback on_done, TokenCallback on_token) {
   auto job = std::make_shared<Job>();
   job->request = request;
   job->on_token = std::move(on_token);
-  return submit(job);
+  job->on_done = std::move(on_done);
+  submit(job);
 }
 
-void Engine::start_profile() {
+void Engine::start_profile(CompletionCallback on_done) {
   auto job = std::make_shared<Job>();
   job->type = Job::Type::StartProfile;
-  (void)submit(job);
+  job->on_done = std::move(on_done);
+  submit(job);
 }
 
-std::string Engine::stop_profile() {
+void Engine::stop_profile(CompletionCallback on_done) {
   auto job = std::make_shared<Job>();
   job->type = Job::Type::StopProfile;
-  return submit(job).profile_dir;
+  job->on_done = std::move(on_done);
+  submit(job);
 }
 
-Engine::Result Engine::submit(const std::shared_ptr<Job>& job) {
-  auto result = job->result.get_future();
+void Engine::submit(const std::shared_ptr<Job>& job) {
+  if (!job->on_done) {
+    throw std::invalid_argument("Completion callback is required");
+  }
   {
     std::lock_guard<std::mutex> lock(_mutex);
     if (_stopping) {
@@ -136,7 +141,6 @@ Engine::Result Engine::submit(const std::shared_ptr<Job>& job) {
     _jobs.push(job);
   }
   _condition.notify_one();
-  return result.get();
 }
 
 void Engine::run(
@@ -196,9 +200,11 @@ void Engine::run(
         job = _jobs.front();
         _jobs.pop();
       }
+      Result result;
+      std::exception_ptr error;
       try {
         if (job->type == Job::Type::Generate) {
-          job->result.set_value(generate(runner, tokenizer, *job));
+          result = generate(runner, tokenizer, *job);
         }
         else {
 #if USE_NPU
@@ -223,16 +229,24 @@ void Engine::run(
             TORCH_CHECK(destroy_ret == ACL_SUCCESS, "aclprofDestroyConfig failed: ", destroy_ret);
             TORCH_CHECK(finalize_ret == ACL_SUCCESS, "aclprofFinalize failed: ", finalize_ret);
           }
-          Result result;
-          result.profile_dir = session_dir;
-          job->result.set_value(std::move(result));
+          result.profile_dir = start ? profile_dir : session_dir;
 #else
           throw std::invalid_argument("Profiling requires an NPU build");
 #endif
         }
       }
       catch (...) {
-        job->result.set_exception(std::current_exception());
+        error = std::current_exception();
+      }
+      // Response handling must not terminate inference or complete a job twice.
+      try {
+        job->on_done(result, error);
+      }
+      catch (const std::exception& callback_error) {
+        LOG(ERROR) << "Engine completion callback: " << callback_error.what();
+      }
+      catch (...) {
+        LOG(ERROR) << "Engine completion callback: unknown exception";
       }
     }
   }

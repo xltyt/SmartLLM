@@ -3,6 +3,7 @@
 
 #include <condition_variable>
 #include <functional>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -29,6 +30,9 @@ public:
   };
   // Return false when the consumer disconnects, to stop generation.
   using TokenCallback = std::function<bool(const std::string&)>;
+  // Called once on the inference thread for each accepted job; error is null on success.
+  // Callbacks may run before submission returns and must not block on other jobs.
+  using CompletionCallback = std::function<void(const Result&, std::exception_ptr)>;
 
   Engine(
     const std::string& model_path,
@@ -38,19 +42,23 @@ public:
     const std::string& profile_dir = ""
     );
   ~Engine();
-  Result generate(const Request& request, TokenCallback on_token = {});
-  void start_profile();
-  std::string stop_profile();
+  void generate(const Request& request, CompletionCallback on_done, TokenCallback on_token = {});
+  void start_profile(CompletionCallback on_done);
+  void stop_profile(CompletionCallback on_done);
 
 private:
   struct Job {
-    enum class Type { Generate, StartProfile, StopProfile };
+    enum class Type {
+      Generate,
+      StartProfile,
+      StopProfile
+    };
     Type type = Type::Generate;
     Request request;
     TokenCallback on_token;
-    std::promise<Result> result;
+    CompletionCallback on_done;
   };
-  Result submit(const std::shared_ptr<Job>& job);
+  void submit(const std::shared_ptr<Job>& job);
   void run(
     std::string model_path,
     std::string device,
