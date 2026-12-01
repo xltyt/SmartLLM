@@ -190,7 +190,8 @@ public:
     const std::vector<int64_t>& input_ids,
     int start_pos = 0
     );
-  // Rectangular [batch, sequence] IDs; every row shares start_pos.
+  // Nonempty rows are right-padded internally; every row shares start_pos.
+  // Outputs after each row's input length are padding and must be ignored.
   torch::Tensor forward(
     const std::vector<std::vector<int64_t>>& input_ids,
     int start_pos = 0);
@@ -248,7 +249,9 @@ public:
     int logits_to_keep = 1,
     int start_pos = 0
     );
-  // Batch calls use an explicit vector<vector<int64_t>> with equal row lengths.
+  // Batch rows may have different lengths; padding outputs must be ignored.
+  // Positive logits_to_keep selects each row's last valid tokens, right-padded
+  // to min(logits_to_keep, longest row). Nonpositive values return all positions.
   torch::Tensor forward(
     const std::vector<std::vector<int64_t>>& input_ids,
     int logits_to_keep = 1,

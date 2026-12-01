@@ -1,6 +1,7 @@
 #include "qwen3.h"
 #include "safetensors.hh"
 #include <fstream>
+#include <algorithm>
 #include <vector>
 #include <limits>
 #include <timer.h>
@@ -791,7 +792,11 @@ torch::Tensor Qwen3Model::forward(
     const std::vector<std::vector<int64_t>>& input_ids, int start_pos) {
   TORCH_CHECK(!input_ids.empty() && !input_ids.front().empty(), "Batch input must be nonempty");
   const int64_t batch_size = input_ids.size();
-  const int64_t seq_len = input_ids.front().size();
+  int64_t seq_len = 0;
+  for (const auto& row : input_ids) {
+    TORCH_CHECK(!row.empty(), "Batch input rows must be nonempty");
+    seq_len = std::max(seq_len, static_cast<int64_t>(row.size()));
+  }
   TORCH_CHECK(start_pos >= 0, "Invalid start position");
   TORCH_CHECK(_kv_cache == nullptr ||
               (_kv_cache->batch_size() == batch_size && start_pos <= _kv_cache->capacity() &&
@@ -800,11 +805,12 @@ torch::Tensor Qwen3Model::forward(
   std::vector<int64_t> flat_ids;
   flat_ids.reserve(batch_size * seq_len);
   for (const auto& row : input_ids) {
-    TORCH_CHECK(static_cast<int64_t>(row.size()) == seq_len, "Batch input rows must have equal lengths");
     for (int64_t id : row) {
       TORCH_CHECK(id >= 0 && id < embed_tokens->weight.size(0), "Token is outside the vocabulary");
       flat_ids.push_back(id);
     }
+    // Right padding is after every valid query, so the causal mask excludes it.
+    flat_ids.insert(flat_ids.end(), seq_len - row.size(), 0);
   }
   const auto device = embed_tokens->weight.device();
   auto ids = torch::tensor(flat_ids, torch::TensorOptions().dtype(torch::kInt64))
@@ -997,7 +1003,21 @@ torch::Tensor Qwen3ForCausalLM::forward(
   auto hidden_states = model->forward(input_ids, start_pos);
   const int64_t seq_len = hidden_states.size(1);
   if (logits_to_keep > 0 && logits_to_keep < seq_len) {
-    hidden_states = hidden_states.slice(1, seq_len - logits_to_keep, seq_len);
+    const bool equal_lengths = std::all_of(input_ids.begin(), input_ids.end(),
+      [seq_len](const auto& row) { return static_cast<int64_t>(row.size()) == seq_len; });
+    if (equal_lengths) {
+      hidden_states = hidden_states.slice(1, seq_len - logits_to_keep, seq_len);
+    }
+    else {
+      auto selected = torch::zeros({hidden_states.size(0), logits_to_keep, hidden_states.size(2)},
+                                   hidden_states.options());
+      for (int64_t b = 0; b < hidden_states.size(0); ++b) {
+        const int64_t length = input_ids[b].size();
+        const int64_t keep = std::min<int64_t>(logits_to_keep, length);
+        selected[b].narrow(0, 0, keep).copy_(hidden_states[b].slice(0, length - keep, length));
+      }
+      hidden_states = selected;
+    }
   }
   return lm_head(hidden_states);
 }

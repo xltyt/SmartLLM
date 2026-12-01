@@ -1067,10 +1067,69 @@ TEST_F(Qwen3Batch, GreedyGenerationMatchesIndividualRows) {
   }
 }
 
+TEST_F(Qwen3Batch, PaddedForwardMatchesIndividualRows) {
+  std::vector<std::vector<int64_t>> prompts{{0}, {2, 0, 11, 15, 23}};
+  for (int order = 0; order < 2; ++order) {
+    for (int start : {0, 2}) {
+      for (int keep : {0, 1, 2, 5, 8}) {
+        batch_cache->reset();
+        if (start) {
+          (void)batch->forward(std::vector<std::vector<int64_t>>{{7, 8}, {7, 8}});
+        }
+        auto actual = batch->forward(prompts, keep, start);
+        ASSERT_EQ(actual.size(0), 2);
+        ASSERT_EQ(actual.size(1), keep > 0 && keep < 5 ? keep : 5);
+        ASSERT_EQ(actual.size(2), 64);
+        for (int b = 0; b < 2; ++b) {
+          single_cache->reset();
+          if (start) {
+            (void)single->forward({7, 8});
+          }
+          auto expected = single->forward(prompts[b], keep, start);
+          SCOPED_TRACE("order=" + std::to_string(order) + " start=" + std::to_string(start) + " keep=" + std::to_string(keep));
+          ExpectClose(actual.narrow(0, b, 1).narrow(1, 0, expected.size(1)), expected);
+        }
+      }
+    }
+    std::swap(prompts[0], prompts[1]);
+  }
+}
+
+TEST_F(Qwen3Batch, PaddedPrefillThenDecodeMatchesIndividualRows) {
+  const std::vector<std::vector<int64_t>> prompts{{1}, {2, 6, 11, 15, 23}};
+  std::vector<torch::Tensor> expected[2];
+  for (int b = 0; b < 2; ++b) {
+    single_cache->reset();
+    expected[b].push_back(single->forward(prompts[b]).clone());
+    for (int step = 0; step < 6; ++step) {
+      const int64_t token = (step * 7 + b * 13 + 3) % 64;
+      expected[b].push_back(single->forward({token}, 1, prompts[b].size() + step).clone());
+    }
+  }
+  auto options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+  for (int run = 0; run < 2; ++run) {
+    // Keep the previous run's KV tail to exercise masking past the real lengths.
+    auto logits = batch->forward(prompts);
+    for (int b = 0; b < 2; ++b) {
+      ExpectClose(logits.narrow(0, b, 1), expected[b][0]);
+    }
+    for (int step = 0; step < 6; ++step) {
+      auto ids = torch::tensor({(step * 7 + 3) % 64, (step * 7 + 16) % 64}, options).view({2, 1});
+      auto positions = torch::tensor({1 + step, 5 + step}, options);
+      logits = batch->forward_static_decode(ids, DecodeContext{positions, 32});
+      for (int b = 0; b < 2; ++b) {
+        SCOPED_TRACE("run=" + std::to_string(run) + " row=" + std::to_string(b) + " step=" + std::to_string(step));
+        ExpectClose(logits.narrow(0, b, 1), expected[b][step + 1]);
+      }
+    }
+  }
+}
+
 TEST_F(Qwen3Batch, RejectsInvalidBatchShapes) {
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{}), c10::Error);
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{}, {}}), c10::Error);
-  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {2, 3}}), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {}}), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, std::vector<int64_t>(33, 2)}), c10::Error);
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}}), c10::Error);
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {64}}), c10::Error);
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {-1}}), c10::Error);

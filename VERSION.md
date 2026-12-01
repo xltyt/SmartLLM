@@ -33,4 +33,5 @@
 | 2026-11-25 | 增加model engine和服务 |
 | 2026-11-26 | 增加profile |
 | 2026-11-27 | scatter_优化为npu_scatter_nd_update_ |
-| 2026-11-30 | qwen3计算层增加batch>1支持 |
+| 2026-11-30 | qwen3计算层增加batch>1支持(等长) |
+| 2026-12-01 | batch>1支持不等长(padding) |
