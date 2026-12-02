@@ -189,13 +189,22 @@ endif
 ifeq ($(MODE),gpu)
   TEST_LAYERS_MODULE_NAME=test_layers_gpu_$(CUDA_VERSION)
   TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3_gpu_$(CUDA_VERSION)
+  TEST_RUNNER_MODULE_NAME=test_runner_gpu_$(CUDA_VERSION)
+  TEST_KV_CACHE_MODULE_NAME=test_kv_cache_gpu_$(CUDA_VERSION)
+  TEST_GRAPH_MODULE_NAME=test_graph_gpu_$(CUDA_VERSION)
 else
   ifeq ($(MODE),npu)
     TEST_LAYERS_MODULE_NAME=test_layers_npu_$(CANN_VERSION)
     TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3_npu_$(CANN_VERSION)
+    TEST_RUNNER_MODULE_NAME=test_runner_npu_$(CANN_VERSION)
+    TEST_KV_CACHE_MODULE_NAME=test_kv_cache_npu_$(CANN_VERSION)
+    TEST_GRAPH_MODULE_NAME=test_graph_npu_$(CANN_VERSION)
   else
     TEST_LAYERS_MODULE_NAME=test_layers
     TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3
+    TEST_RUNNER_MODULE_NAME=test_runner
+    TEST_KV_CACHE_MODULE_NAME=test_kv_cache
+    TEST_GRAPH_MODULE_NAME=test_graph
   endif
 endif
 TEST_MODEL_UTILS_MODULE_NAME=test_module_utils
@@ -204,6 +213,9 @@ test: \
 	$(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_MODEL_UTILS_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) \
+	$(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME) \
+	$(TEST_DIR)/$(TEST_KV_CACHE_MODULE_NAME) \
+	$(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) \
 	$(TEST_DIR)/test_token
 
 $(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) : \
@@ -224,6 +236,18 @@ $(TEST_DIR)/$(TEST_MODEL_UTILS_MODULE_NAME) : \
 $(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) : \
 	$(OBJS_DIR)/model/qwen3/test_qwen3.o \
 	$(OBJS_DIR)/model/qwen3/qwen3.o \
+	$(OBJS_DIR)/kv_cache.o \
+	$(OBJS_DIR)/layers/layer_norm.o \
+	$(OBJS_DIR)/utils/model_utils.o \
+	$(OBJS_DIR)/token/core_bpe.o \
+	$(OBJS_DIR)/token/tiktoken.o \
+	$(OBJS_DIR)/token/qwen_token.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(STRIP) $@
+
+$(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME) : \
+	$(OBJS_DIR)/test_runner.o \
+	$(OBJS_DIR)/model/qwen3/qwen3.o \
 	$(OBJS_DIR)/graph.o \
 	$(OBJS_DIR)/runner.o \
 	$(OBJS_DIR)/kv_cache.o \
@@ -232,6 +256,22 @@ $(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) : \
 	$(OBJS_DIR)/token/core_bpe.o \
 	$(OBJS_DIR)/token/tiktoken.o \
 	$(OBJS_DIR)/token/qwen_token.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(STRIP) $@
+
+$(TEST_DIR)/$(TEST_KV_CACHE_MODULE_NAME) : \
+	$(OBJS_DIR)/test_kv_cache.o \
+	$(OBJS_DIR)/kv_cache.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(STRIP) $@
+
+$(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) : \
+	$(OBJS_DIR)/test_graph.o \
+	$(OBJS_DIR)/graph.o \
+	$(OBJS_DIR)/model/qwen3/qwen3.o \
+	$(OBJS_DIR)/kv_cache.o \
+	$(OBJS_DIR)/layers/layer_norm.o \
+	$(OBJS_DIR)/utils/model_utils.o
 	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
 	$(STRIP) $@
 
@@ -248,12 +288,12 @@ $(TEST_DIR)/test_token : \
 	$(STRIP) $@
 
 # Shared cache and model declarations are used across directory boundaries.
-$(OBJS_DIR)/kv_cache.o $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/model/qwen3/test_qwen3.o: kv_cache.h
-$(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/model/qwen3/test_qwen3.o: model/qwen3/qwen3.h
+$(OBJS_DIR)/kv_cache.o $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_kv_cache.o $(OBJS_DIR)/test_graph.o: kv_cache.h
+$(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o: model/qwen3/qwen3.h
 
 # Rebuild graph users when its class layout changes.
-$(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/model/qwen3/test_qwen3.o: graph.h
-$(OBJS_DIR)/runner.o $(OBJS_DIR)/model/qwen3/test_qwen3.o: runner.h
+$(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o: graph.h
+$(OBJS_DIR)/runner.o $(OBJS_DIR)/test_runner.o: runner.h
 
 $(OBJS_DIR)/engine.o: engine.h runner.h graph.h token/qwen_token.h
 $(OBJS_DIR)/main.o: engine.h flags.h
@@ -274,6 +314,7 @@ clean:
 	rm -f $(OBJS_DIR)/token/test_token.o
 	rm -f $(OBJS_DIR)/utils/test_model_utils.o
 	rm -f $(OBJS_DIR)/model/qwen3/test_qwen3.o
+	rm -f $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_kv_cache.o $(OBJS_DIR)/test_graph.o
 	rm -rf rpc_data
 
 distclean:

@@ -40,3 +40,4 @@
 | 2026-12-01 | 修复"cann 9.0.0反复开启profiling后core"的问题 |
 | 2026-12-02 | runner/engine支持batch>1合并(eager,调度不均衡:8并发执行,Run/Wait交替等待) |
 | 2026-12-02 | batch>1支持graph |
+| 2026-12-02 | 拆分单元测试范围 |
