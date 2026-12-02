@@ -32,13 +32,15 @@ public:
   torch::Tensor prefill(std::initializer_list<int64_t> input_ids) {
     return prefill(std::vector<int64_t>(input_ids));
   }
-  // Each row uses its own KV position. Batch>1 currently uses eager decode.
-  torch::Tensor decode(const std::vector<int64_t>& token_ids,
-                       const std::vector<int64_t>& positions);
+  // Each row uses its own KV position. Graphs are captured once per batch size.
+  torch::Tensor decode(
+    const std::vector<int64_t>& token_ids,
+    const std::vector<int64_t>& positions
+    );
   // Call between requests. Keeps weights, buffers and any captured graph.
   void reset();
 
-  bool graph_enabled() const { return _decode_graph != nullptr; }
+  bool graph_enabled() const;
   int64_t capture_count() const;
   int64_t replay_count() const;
 
@@ -52,7 +54,8 @@ private:
   std::unique_ptr<Qwen3ForCausalLM> _model;
   torch::Tensor _decode_token;
   torch::Tensor _decode_position;
-  std::unique_ptr<DecodeGraph> _decode_graph;
+  // Each graph keeps fixed IO and shares the same preallocated KV storage.
+  std::vector<std::unique_ptr<DecodeGraph>> _decode_graphs;
 };
 
 #endif

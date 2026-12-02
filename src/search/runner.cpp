@@ -68,7 +68,14 @@ Runner::Runner(
   _decode_token = torch::zeros({1, 1}, input_options);
   _decode_position = torch::zeros({1}, input_options);
   if (decode_graph) {
-    _decode_graph = std::make_unique<DecodeGraph>(*_model, _max_seq_len);
+    _decode_graphs.resize(_max_batch_size);
+    for (int batch_size = 1; batch_size <= _max_batch_size; ++batch_size) {
+      _decode_graphs[batch_size - 1] = std::make_unique<DecodeGraph>(
+        *_model,
+        _max_seq_len,
+        batch_size
+        );
+    }
   }
 }
 
@@ -87,8 +94,8 @@ torch::Tensor Runner::decode(int64_t token_id, int64_t position) {
   TORCH_CHECK(_batch_size == 1, "Scalar decode requires a single-row prefill");
   TORCH_CHECK(position >= 0 && position < _max_seq_len, "Decode position exceeds KV capacity");
   TORCH_CHECK(token_id >= 0 && token_id < _vocab_size, "Decode token is outside the vocabulary");
-  if (_decode_graph) {
-    return _decode_graph->forward(token_id, position);
+  if (graph_enabled()) {
+    return _decode_graphs[0]->forward(token_id, position);
   }
 #if USE_GPU
   return _model->forward({token_id}, 1, position);
@@ -118,8 +125,10 @@ torch::Tensor Runner::prefill(const std::vector<std::vector<int64_t>>& input_ids
   return _model->forward(input_ids, 1, 0);
 }
 
-torch::Tensor Runner::decode(const std::vector<int64_t>& token_ids,
-                            const std::vector<int64_t>& positions) {
+torch::Tensor Runner::decode(
+  const std::vector<int64_t>& token_ids,
+  const std::vector<int64_t>& positions
+  ) {
   TORCH_CHECK(token_ids.size() == static_cast<size_t>(_batch_size) &&
               positions.size() == token_ids.size(), "Decode rows must match the active KV batch");
   if (token_ids.size() == 1) {
@@ -128,6 +137,9 @@ torch::Tensor Runner::decode(const std::vector<int64_t>& token_ids,
   for (size_t b = 0; b < token_ids.size(); ++b) {
     TORCH_CHECK(token_ids[b] >= 0 && token_ids[b] < _vocab_size, "Decode token is outside the vocabulary");
     TORCH_CHECK(positions[b] >= 0 && positions[b] < _max_seq_len, "Decode position exceeds KV capacity");
+  }
+  if (graph_enabled()) {
+    return _decode_graphs[_batch_size - 1]->forward(token_ids, positions);
   }
   auto options = torch::TensorOptions().dtype(torch::kInt64);
   auto ids = torch::tensor(token_ids, options).view({static_cast<int64_t>(token_ids.size()), 1})
@@ -139,13 +151,25 @@ torch::Tensor Runner::decode(const std::vector<int64_t>& token_ids,
 void Runner::reset() {
   _kv_cache->reset();
 }
+  
+bool Runner::graph_enabled() const {
+  return !_decode_graphs.empty();
+}
 
 int64_t Runner::capture_count() const {
-  return _decode_graph ? _decode_graph->capture_count() : 0;
+  int64_t count = 0;
+  for (const auto& graph : _decode_graphs) {
+    count += graph->capture_count();
+  }
+  return count;
 }
 
 int64_t Runner::replay_count() const {
-  return _decode_graph ? _decode_graph->replay_count() : 0;
+  int64_t count = 0;
+  for (const auto& graph : _decode_graphs) {
+    count += graph->replay_count();
+  }
+  return count;
 }
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

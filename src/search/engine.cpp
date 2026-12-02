@@ -258,11 +258,27 @@ void Engine::run(
     // These objects are destroyed on the inference thread before NPU finalization.
     Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size);
     QwenToken tokenizer(model_path);
-    (void)runner.prefill({1});
-    if (max_seq_len > 1) {
-      (void)runner.decode(1, 1);
+    if (decode_graph) {
+      // Capture every allowed batch before ready: requests only replay these graphs.
+      for (int batch_size = 1; batch_size <= max_batch_size; ++batch_size) {
+        (void)runner.prefill(std::vector<std::vector<int64_t>>(batch_size, {1}));
+        (void)runner.decode(std::vector<int64_t>(batch_size, 1),
+                            std::vector<int64_t>(batch_size, max_seq_len > 1 ? 1 : 0));
+        runner.reset();
+        LOG(INFO) << "Decode graph ready: batch=" << batch_size
+                  << ", context_len=" << max_seq_len
+                  << ", captures=" << runner.capture_count();
+      }
+      TORCH_CHECK(runner.capture_count() == max_batch_size,
+                  "Startup must capture every configured decode batch");
     }
-    runner.reset();
+    else {
+      (void)runner.prefill({1});
+      if (max_seq_len > 1) {
+        (void)runner.decode(1, 1);
+      }
+      runner.reset();
+    }
 #if USE_NPU
     torch::npu::synchronize();
 #elif USE_GPU

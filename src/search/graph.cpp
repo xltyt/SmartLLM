@@ -13,14 +13,17 @@ bool DecodeGraph::supported() {
 #endif
 }
 
-DecodeGraph::DecodeGraph(Qwen3ForCausalLM& model, int64_t context_len)
-  : _model(model), _device(model.model->embed_tokens->weight.device()),
-    _context_len(context_len) {
+DecodeGraph::DecodeGraph(Qwen3ForCausalLM& model, int64_t context_len, int64_t batch_size) :
+  _model(model),
+  _device(model.model->embed_tokens->weight.device()),
+  _context_len(context_len),
+  _batch_size(batch_size) {
+
   TORCH_CHECK(supported(), "Decode graph requires an NPU build");
   TORCH_CHECK(_device.is_privateuseone(), "Decode graph requires an NPU model");
   // KVCache validates batch and capacity during the warmup before capture.
-  TORCH_CHECK(context_len > 0,
-              "Decode graph requires a valid fixed context length");
+  TORCH_CHECK(context_len > 0 && batch_size > 0,
+              "Decode graph requires a positive batch size and fixed context length");
 }
 
 DecodeGraph::~DecodeGraph() {
@@ -40,10 +43,15 @@ DecodeGraph::~DecodeGraph() {
 }
 
 #if USE_NPU
-void DecodeGraph::update_inputs(int64_t token_id, int64_t position) {
+void DecodeGraph::update_inputs(
+  const std::vector<int64_t>& token_ids,
+  const std::vector<int64_t>& positions
+  ) {
   auto* values = _host_input.data_ptr<int64_t>();
-  values[0] = token_id;
-  values[1] = position;
+  for (int64_t b = 0; b < _batch_size; ++b) {
+    values[b] = token_ids[b];
+    values[_batch_size + b] = positions[b];
+  }
   // Deliberately outside capture. Blocking copy preserves host buffer life.
   _device_input.copy_(_host_input, /*non_blocking=*/false);
 }
@@ -56,15 +64,18 @@ void DecodeGraph::order_stream(c10_npu::NPUStream current) {
   _previous_stream = current;
 }
 
-void DecodeGraph::capture(int64_t token_id, int64_t position,
-                              c10_npu::NPUStream caller_stream) {
+void DecodeGraph::capture(
+  const std::vector<int64_t>& token_ids,
+  const std::vector<int64_t>& positions,
+  c10_npu::NPUStream caller_stream
+  ) {
   _capture_stream = c10_npu::getNPUStreamFromPool(_device.index());
   _graph = std::make_unique<c10_npu::NPUGraph>();
-  _host_input = torch::empty({2}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
-  _device_input = torch::empty({2}, torch::TensorOptions().dtype(torch::kInt64).device(_device));
-  _token = _device_input.narrow(0, 0, 1).view({1, 1});
-  _position = _device_input.narrow(0, 1, 1);
-  update_inputs(token_id, position);
+  _host_input = torch::empty({2 * _batch_size}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+  _device_input = torch::empty({2 * _batch_size}, torch::TensorOptions().dtype(torch::kInt64).device(_device));
+  _token = _device_input.narrow(0, 0, _batch_size).view({_batch_size, 1});
+  _position = _device_input.narrow(0, _batch_size, _batch_size);
+  update_inputs(token_ids, positions);
   caller_stream.synchronize();  // Includes the preceding eager prefill.
   c10_npu::NPUStreamGuard stream_guard(*_capture_stream);
   DecodeContext context{_position, _context_len};
@@ -77,6 +88,7 @@ void DecodeGraph::capture(int64_t token_id, int64_t position,
   bool begun = false;
   bool ending = false;
   try {
+    LOG(INFO) << "DecodeGraph Capture[" << _batch_size << "]";
     _graph->capture_begin();
     begun = true;
     _output = _model.forward_static_decode(_token, context);
@@ -103,22 +115,34 @@ void DecodeGraph::capture(int64_t token_id, int64_t position,
 #endif
 
 torch::Tensor DecodeGraph::forward(int64_t token_id, int64_t start_pos) {
+  return forward(std::vector<int64_t>{token_id}, std::vector<int64_t>{start_pos});
+}
+
+torch::Tensor DecodeGraph::forward(
+  const std::vector<int64_t>& token_ids,
+  const std::vector<int64_t>& positions
+  ) {
   torch::NoGradGuard no_grad;
   TORCH_CHECK(!_capture_failed, "Previous NPU graph capture failed; recover the runtime before continuing");
   TORCH_CHECK(!_model.is_training(), "Decode graph requires eval mode");
-  TORCH_CHECK(start_pos >= 0 && start_pos < _context_len, "Decode position exceeds graph context");
-  TORCH_CHECK(token_id >= 0 && token_id < _model.model->embed_tokens->weight.size(0),
-              "Decode token is outside the vocabulary");
+  TORCH_CHECK(token_ids.size() == static_cast<size_t>(_batch_size) &&
+              positions.size() == token_ids.size(), "Decode rows must match the captured batch size");
+  for (int64_t b = 0; b < _batch_size; ++b) {
+    TORCH_CHECK(positions[b] >= 0 && positions[b] < _context_len,
+                "Decode position exceeds graph context");
+    TORCH_CHECK(token_ids[b] >= 0 && token_ids[b] < _model.model->embed_tokens->weight.size(0),
+                "Decode token is outside the vocabulary");
+  }
 #if USE_NPU
   c10_npu::NPUGuard device_guard(_device);
   auto stream = c10_npu::getCurrentNPUStream(_device.index());
   order_stream(stream);
   try {
     if (_captures == 0) {
-      capture(token_id, start_pos, stream);
+      capture(token_ids, positions, stream);
     }
     else {
-      update_inputs(token_id, start_pos);
+      update_inputs(token_ids, positions);
     }
     _graph->replay();
     ++_replays;

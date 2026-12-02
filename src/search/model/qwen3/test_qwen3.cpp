@@ -779,7 +779,7 @@ TEST_F(Qwen3StaticDecode, RunnerBatchesMatchSingleRowsAndReuseGraph) {
 #else
   const auto dtype = torch::kHalf;
 #endif
-  Runner runner(path, device, dtype, 32, FLAGS_decode_graph, 3);
+  Runner runner(path, device, dtype, 32, FLAGS_decode_graph, 4);
   const std::vector<std::vector<int64_t>> prompts{{1, 4, 9}, {2, 5, 8, 11, 14}};
   const std::vector<std::vector<int64_t>> forced{{7, 10, 13}, {6, 12, 18}};
   std::vector<std::vector<torch::Tensor>> reference(2);
@@ -792,14 +792,21 @@ TEST_F(Qwen3StaticDecode, RunnerBatchesMatchSingleRowsAndReuseGraph) {
     }
   }
   const auto captures = runner.capture_count();
+  int64_t expected_captures = captures;
+  bool captured[5] = {false, true, false, false, false};
   for (const std::vector<size_t>& order : {std::vector<size_t>{0, 1},
-                                         std::vector<size_t>{1, 0, 1}}) {
+                                         std::vector<size_t>{1, 0, 1},
+                                         std::vector<size_t>{1, 0, 1, 0},
+                                         std::vector<size_t>{1, 0},
+                                         std::vector<size_t>{0, 1, 0},
+                                         std::vector<size_t>{0, 1, 0, 1}}) {
     std::vector<std::vector<int64_t>> batch;
     for (auto b : order) {
       batch.push_back(prompts[b]);
     }
     runner.reset();
     auto actual = runner.prefill(batch);
+    const auto replays_before = runner.replay_count();
     EXPECT_THROW(runner.decode(1, 0), c10::Error);
     EXPECT_THROW(runner.decode(std::vector<int64_t>{1}, std::vector<int64_t>{0}), c10::Error);
     for (size_t step = 0; step <= forced[0].size(); ++step) {
@@ -821,14 +828,26 @@ TEST_F(Qwen3StaticDecode, RunnerBatchesMatchSingleRowsAndReuseGraph) {
         actual = runner.decode(tokens, positions);
       }
     }
+    if (FLAGS_decode_graph) {
+      if (!captured[order.size()]) {
+        ++expected_captures;
+        captured[order.size()] = true;
+      }
+      EXPECT_EQ(runner.capture_count(), expected_captures);
+      EXPECT_EQ(runner.replay_count(), replays_before + forced[0].size());
+    }
+    else {
+      EXPECT_EQ(runner.capture_count(), 0);
+      EXPECT_EQ(runner.replay_count(), 0);
+    }
   }
   runner.reset();
   auto again = runner.prefill(prompts[0]).to(torch::kCPU);
   EXPECT_TRUE(torch::equal(again, reference[0][0]));
   again = runner.decode(forced[0][0], prompts[0].size()).to(torch::kCPU);
   EXPECT_TRUE(torch::equal(again, reference[0][1]));
-  EXPECT_EQ(runner.capture_count(), captures);
-  EXPECT_THROW(runner.prefill(std::vector<std::vector<int64_t>>{{1}, {2}, {3}, {4}}), c10::Error);
+  EXPECT_EQ(runner.capture_count(), captures + (FLAGS_decode_graph ? 3 : 0));
+  EXPECT_THROW(runner.prefill(std::vector<std::vector<int64_t>>{{1}, {2}, {3}, {4}, {5}}), c10::Error);
   EXPECT_THROW(runner.prefill(std::vector<std::vector<int64_t>>{{1}, {}}), c10::Error);
 }
 
@@ -1187,6 +1206,52 @@ TEST_F(Qwen3Batch, PaddedPrefillThenDecodeMatchesIndividualRows) {
     }
   }
 }
+
+#if USE_NPU
+TEST_F(Qwen3Batch, GraphMatchesStaticDecodeAcrossIndependentPositions) {
+  if (!FLAGS_decode_graph) {
+    GTEST_SKIP() << "Enable --decode_graph to validate graph replay";
+  }
+  const std::vector<std::vector<int64_t>> prompts{{1}, {2, 6, 11, 15, 23}};
+  auto options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+  std::vector<torch::Tensor> expected;
+  (void)batch->forward(prompts);
+  // The longer row reaches the last cache slot (31).
+  for (int step = 0; step < 27; ++step) {
+    auto ids = torch::tensor({(step * 7 + 3) % 64, (step * 7 + 16) % 64}, options).view({2, 1});
+    auto positions = torch::tensor({1 + step, 5 + step}, options);
+    expected.push_back(batch->forward_static_decode(ids, DecodeContext{positions, 32}).clone());
+  }
+  DecodeGraph graph(*batch, 32, 2);
+  EXPECT_THROW(graph.forward(1, 1), c10::Error);
+  EXPECT_THROW(graph.forward(std::vector<int64_t>{1, 2}, std::vector<int64_t>{1}), c10::Error);
+  EXPECT_THROW(graph.forward(std::vector<int64_t>{1, 2}, std::vector<int64_t>{1, 32}), c10::Error);
+  EXPECT_THROW(graph.forward(std::vector<int64_t>{1, 64}, std::vector<int64_t>{1, 5}), c10::Error);
+  EXPECT_EQ(graph.capture_count(), 0);
+  std::vector<torch::Tensor> retained;
+  for (int run = 0; run < 2; ++run) {
+    if (run == 1) {
+      batch_cache->reset();
+    }
+    // Run 0 deliberately leaves the old KV tail intact, exercising the mask.
+    (void)batch->forward(prompts);
+    for (int step = 0; step < 27; ++step) {
+      auto actual = graph.forward(std::vector<int64_t>{(step * 7 + 3) % 64, (step * 7 + 16) % 64},
+                                  std::vector<int64_t>{1 + step, 5 + step});
+      SCOPED_TRACE("run=" + std::to_string(run) + " step=" + std::to_string(step));
+      ExpectClose(actual, expected[step]);
+      if (run == 0) {
+        retained.push_back(actual);
+      }
+    }
+  }
+  for (size_t step = 0; step < retained.size(); ++step) {
+    ExpectClose(retained[step], expected[step]);
+  }
+  EXPECT_EQ(graph.capture_count(), 1);
+  EXPECT_EQ(graph.replay_count(), 54);
+}
+#endif
 
 TEST_F(Qwen3Batch, RejectsInvalidBatchShapes) {
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{}), c10::Error);
