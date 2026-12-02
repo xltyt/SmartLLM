@@ -798,10 +798,6 @@ torch::Tensor Qwen3Model::forward(
     seq_len = std::max(seq_len, static_cast<int64_t>(row.size()));
   }
   TORCH_CHECK(start_pos >= 0, "Invalid start position");
-  TORCH_CHECK(_kv_cache == nullptr ||
-              (_kv_cache->batch_size() == batch_size && start_pos <= _kv_cache->capacity() &&
-               seq_len <= _kv_cache->capacity() - start_pos),
-              "Batch input must match KV batch size and capacity");
   std::vector<int64_t> flat_ids;
   flat_ids.reserve(batch_size * seq_len);
   for (const auto& row : input_ids) {
@@ -829,11 +825,11 @@ torch::Tensor Qwen3Model::forward_static_decode(
   TORCH_CHECK(false, "Static decode supports CPU and NPU builds only");
 #endif
   TORCH_CHECK(_kv_cache != nullptr, "Static decode needs a KV cache");
-  TORCH_CHECK(context.context_len > 0 && context.context_len <= _kv_cache->capacity(), "Invalid decode context length");
+  TORCH_CHECK(context.context_len > 0, "Invalid decode context length");
   TORCH_CHECK(input_ids.defined() && input_ids.dim() == 2 && input_ids.size(0) > 0 &&
-              input_ids.size(0) == _kv_cache->batch_size() && input_ids.size(1) == 1 &&
+              input_ids.size(1) == 1 &&
               input_ids.scalar_type() == torch::kInt64 && input_ids.device() == device,
-              "Static token input must be int64 [B,1] matching the KV batch on the model device");
+              "Static token input must be int64 [B,1] on the model device");
   TORCH_CHECK(context.positions.defined() && context.positions.dim() == 1 &&
               (context.positions.numel() == 1 || context.positions.numel() == input_ids.size(0)) &&
               context.positions.scalar_type() == torch::kInt64 && context.positions.device() == device,

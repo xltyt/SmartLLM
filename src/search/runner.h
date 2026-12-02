@@ -2,12 +2,13 @@
 #define SMARTLLM_RUNNER_H
 
 #include <memory>
+#include <initializer_list>
 #include <string>
 #include <vector>
 #include "model/qwen3/qwen3.h"
 #include "graph.h"
 
-// Batch=1, serialized calls on one execution stream. The caller initializes
+// Fixed batches, serialized calls on one execution stream. The caller initializes
 // the device runtime before construction and finalizes it after destruction.
 // Sampling and the generation loop remain with the caller.
 class Runner {
@@ -17,7 +18,8 @@ public:
     torch::Device device,
     torch::Dtype dtype,
     int max_seq_len = 2048,
-    bool decode_graph = false
+    bool decode_graph = false,
+    int max_batch_size = 1
     );
   Runner(const Runner&) = delete;
   Runner& operator=(const Runner&) = delete;
@@ -25,16 +27,26 @@ public:
   // Start a prompt at position zero, returning only the last token's logits.
   torch::Tensor prefill(const std::vector<int64_t>& input_ids);
   torch::Tensor decode(int64_t token_id, int64_t position);
+  // Rows may have different prompt lengths; logits have shape [B,1,vocab].
+  torch::Tensor prefill(const std::vector<std::vector<int64_t>>& input_ids);
+  torch::Tensor prefill(std::initializer_list<int64_t> input_ids) {
+    return prefill(std::vector<int64_t>(input_ids));
+  }
+  // Each row uses its own KV position. Batch>1 currently uses eager decode.
+  torch::Tensor decode(const std::vector<int64_t>& token_ids,
+                       const std::vector<int64_t>& positions);
   // Call between requests. Keeps weights, buffers and any captured graph.
   void reset();
 
-  int64_t capacity() const { return _kv_cache->capacity(); }
   bool graph_enabled() const { return _decode_graph != nullptr; }
   int64_t capture_count() const;
   int64_t replay_count() const;
 
 private:
   int64_t _vocab_size;
+  int _max_seq_len;
+  int _max_batch_size;
+  int64_t _batch_size = 1;
   // Destruction order: graph first, then model, then KV cache.
   std::unique_ptr<KVCache> _kv_cache;
   std::unique_ptr<Qwen3ForCausalLM> _model;

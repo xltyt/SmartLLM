@@ -11,6 +11,7 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <vector>
 
 class Runner;
 class QwenToken;
@@ -40,6 +41,7 @@ public:
     const std::string& device,
     int max_seq_len,
     bool decode_graph,
+    int max_batch_size = 1,
     const std::string& profile_dir = ""
     );
   ~Engine();
@@ -60,19 +62,21 @@ private:
     CompletionCallback on_done;
   };
   void submit(const std::shared_ptr<Job>& job);
-  void log_stats(int max_seq_len);
+  void log_stats(int64_t kv_capacity);
+  void generate(
+    Runner& runner,
+    QwenToken& tokenizer,
+    int max_seq_len,
+    std::vector<std::shared_ptr<Job>> jobs
+    );
   void run(
     std::string model_path,
     std::string device,
     int max_seq_len,
     bool decode_graph,
+    int max_batch_size,
     std::string profile_dir,
     std::promise<void> ready
-    );
-  Result generate(
-    Runner& runner,
-    QwenToken& tokenizer,
-    const Job& job
     );
 
   // Guarded by _mutex. Token counters cover the current logging interval.

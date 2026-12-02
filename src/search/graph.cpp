@@ -13,13 +13,14 @@ bool DecodeGraph::supported() {
 #endif
 }
 
-DecodeGraph::DecodeGraph(Qwen3ForCausalLM& model, KVCache& cache, int64_t context_len)
+DecodeGraph::DecodeGraph(Qwen3ForCausalLM& model, int64_t context_len)
   : _model(model), _device(model.model->embed_tokens->weight.device()),
     _context_len(context_len) {
   TORCH_CHECK(supported(), "Decode graph requires an NPU build");
   TORCH_CHECK(_device.is_privateuseone(), "Decode graph requires an NPU model");
-  TORCH_CHECK(cache.batch_size() == 1 && context_len > 0 && context_len <= cache.capacity(),
-              "Decode graph requires batch=1 and a valid fixed context length");
+  // KVCache validates batch and capacity during the warmup before capture.
+  TORCH_CHECK(context_len > 0,
+              "Decode graph requires a valid fixed context length");
 }
 
 DecodeGraph::~DecodeGraph() {

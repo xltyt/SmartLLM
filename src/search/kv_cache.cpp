@@ -12,6 +12,7 @@ KVCache::KVCache(
   torch::Dtype dtype /*= torch::kFloat32*/,
   torch::Device device /*= torch::kCPU*/
   ) {
+  _batch_size = batch_size;
   _num_layers = num_layers;
   _max_seq_len = max_seq_len;
 
@@ -42,31 +43,31 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update(
     throw std::out_of_range("KVCache: Invalid layer_idx: " + std::to_string(layer_idx));
   }
   TORCH_CHECK(k_states.dim() == 4 && k_states.sizes() == v_states.sizes() &&
-              k_states.size(0) == batch_size() && k_states.size(1) == _k_cache[layer_idx].size(1) &&
+              k_states.size(0) == _batch_size && k_states.size(1) == _k_cache[layer_idx].size(1) &&
               k_states.size(3) == _k_cache[layer_idx].size(3), "KV update shape does not match cache");
   if (start_pos < 0 || seq_len <= 0 || start_pos > _max_seq_len || seq_len > _max_seq_len - start_pos) {
     throw std::length_error("KVCache: overflow! max_seq_len: " + std::to_string(_max_seq_len) + ", required: " + std::to_string(start_pos + seq_len));
   }
 
   // Zero-Allocation Copy
-  _k_cache[layer_idx].slice(
+  _k_cache[layer_idx].narrow(0, 0, _batch_size).slice(
     2,                  // Dim
     start_pos,          // Start
     start_pos + seq_len // End
     ).copy_(k_states);
-  _v_cache[layer_idx].slice(
+  _v_cache[layer_idx].narrow(0, 0, _batch_size).slice(
     2,                  // Dim
     start_pos,          // Start
     start_pos + seq_len // End
     ).copy_(v_states);
 
   // All Valid Tensor Util Current Position
-  auto valid_k = _k_cache[layer_idx].slice(
+  auto valid_k = _k_cache[layer_idx].narrow(0, 0, _batch_size).slice(
     2,
     0,
     start_pos + seq_len
     );
-  auto valid_v = _v_cache[layer_idx].slice(
+  auto valid_v = _v_cache[layer_idx].narrow(0, 0, _batch_size).slice(
     2,
     0,
     start_pos + seq_len
@@ -86,7 +87,8 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update_static(
   TORCH_CHECK(layer_idx >= 0 && layer_idx < _num_layers, "Invalid KV layer index");
   TORCH_CHECK(context.context_len > 0 && context.context_len <= _max_seq_len,
               "Invalid static KV context length");
-  const auto& cache = _k_cache[layer_idx];
+  auto cache = _k_cache[layer_idx].narrow(0, 0, _batch_size);
+  auto value_cache = _v_cache[layer_idx].narrow(0, 0, _batch_size);
   const auto& positions = context.positions;
   TORCH_CHECK(positions.defined() && positions.dim() == 1 &&
               (positions.numel() == 1 || positions.numel() == cache.size(0)) &&
@@ -105,8 +107,8 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update_static(
   const int64_t rows = cache.size(0) * cache.size(1);
   auto row_positions = positions.view({-1, 1}).expand({cache.size(0), cache.size(1)}).reshape({rows});
   auto indices = (torch::arange(rows, positions.options()) * cache.size(2) + row_positions).view({rows, 1});
-  auto k_flat = _k_cache[layer_idx].view({-1, cache.size(3)});
-  auto v_flat = _v_cache[layer_idx].view({-1, cache.size(3)});
+  auto k_flat = cache.view({-1, cache.size(3)});
+  auto v_flat = value_cache.view({-1, cache.size(3)});
   at_npu::native::custom_ops::npu_scatter_nd_update_(
     k_flat,
     indices,
@@ -119,11 +121,17 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update_static(
     );
 #else
   auto indices = positions.view({-1,1,1,1}).expand(k_states.sizes()).contiguous();
-  _k_cache[layer_idx].scatter_(2, indices, k_states);
-  _v_cache[layer_idx].scatter_(2, indices, v_states);
+  cache.scatter_(2, indices, k_states);
+  value_cache.scatter_(2, indices, v_states);
 #endif
-  return {_k_cache[layer_idx].narrow(2, 0, context.context_len),
-          _v_cache[layer_idx].narrow(2, 0, context.context_len)};
+  return {cache.narrow(2, 0, context.context_len),
+          value_cache.narrow(2, 0, context.context_len)};
+}
+
+void KVCache::set_batch_size(int64_t batch_size) {
+  TORCH_CHECK(batch_size > 0 && batch_size <= _k_cache.front().size(0),
+              "Active batch size exceeds KV allocation");
+  _batch_size = batch_size;
 }
 
 void KVCache::reset() {

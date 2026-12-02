@@ -453,6 +453,8 @@ int64_t greedy_token_id(const torch::Tensor& logits) {
 
 class Qwen3RunnerCache : public ::testing::Test {
  protected:
+  static constexpr int kMaxSeqLen = 2048;
+
   static void SetUpTestSuite() {
     LOG(INFO) << "num_threads: " << torch::get_num_threads();
     LOG(INFO) << "num_interop_threads: " << torch::get_num_interop_threads();
@@ -477,7 +479,7 @@ class Qwen3RunnerCache : public ::testing::Test {
     const auto dtype = torch::kHalf;
 #endif
     runner = std::make_unique<Runner>("/data/" + model_name, device, dtype,
-                                          2048, FLAGS_decode_graph);
+                                          kMaxSeqLen, FLAGS_decode_graph);
     LOG(INFO) << "Model Loaded";
   }
 
@@ -526,7 +528,7 @@ TEST_F(Qwen3RunnerCache, Correctness) {
     static_cast<int64_t>(ref_output_ids.size()) - prompt_len);
   ASSERT_EQ(gen_len, ref_logits.size(0));
   ASSERT_GT(gen_len, 0);
-  ASSERT_LE(prompt_len + gen_len - 1, runner->capacity());
+  ASSERT_LE(prompt_len + gen_len - 1, kMaxSeqLen);
   const int64_t replays_before = runner->replay_count();
 
   std::vector<int64_t> greedy_tokens = ref_input_ids;
@@ -668,8 +670,8 @@ TEST_F(Qwen3RunnerCache, Perf) {
     static_cast<int64_t>(max_new_tokens),
     static_cast<int64_t>(ref_output_ids.size()) - prompt_len);
   ASSERT_GT(gen_len, 0);
-  ASSERT_LT(prompt_len, runner->capacity());
-  ASSERT_LE(prompt_len + gen_len - 1, runner->capacity());
+  ASSERT_LT(prompt_len, kMaxSeqLen);
+  ASSERT_LE(prompt_len + gen_len - 1, kMaxSeqLen);
   const int64_t replays_before = runner->replay_count();
 
   {
@@ -730,7 +732,7 @@ TEST_F(Qwen3RunnerCache, Perf) {
 
 TEST_F(Qwen3RunnerCache, ResetReusesGraphAndClearsRequest) {
   EXPECT_THROW(runner->prefill({}), c10::Error);
-  EXPECT_THROW(runner->decode(1, runner->capacity()), c10::Error);
+  EXPECT_THROW(runner->decode(1, kMaxSeqLen), c10::Error);
   EXPECT_THROW(runner->decode(-1, 0), c10::Error);
   EXPECT_THROW(runner->decode(1, -1), c10::Error);
   const std::vector<int64_t> prompt{1, 4, 9};
@@ -768,6 +770,67 @@ class Qwen3StaticDecode : public ::testing::Test {
 };
 
 torch::Device Qwen3StaticDecode::device = torch::Device(torch::kCPU);
+
+TEST_F(Qwen3StaticDecode, RunnerBatchesMatchSingleRowsAndReuseGraph) {
+  const char* name = std::getenv("MODEL_NAME");
+  std::string path = std::string("/data/") + (name ? name : "Qwen3-0.6B");
+#if USE_NPU
+  const auto dtype = torch::kBFloat16;
+#else
+  const auto dtype = torch::kHalf;
+#endif
+  Runner runner(path, device, dtype, 32, FLAGS_decode_graph, 3);
+  const std::vector<std::vector<int64_t>> prompts{{1, 4, 9}, {2, 5, 8, 11, 14}};
+  const std::vector<std::vector<int64_t>> forced{{7, 10, 13}, {6, 12, 18}};
+  std::vector<std::vector<torch::Tensor>> reference(2);
+  for (size_t b = 0; b < prompts.size(); ++b) {
+    runner.reset();
+    reference[b].push_back(runner.prefill(prompts[b]).to(torch::kCPU).clone());
+    for (size_t step = 0; step < forced[b].size(); ++step) {
+      reference[b].push_back(runner.decode(forced[b][step], prompts[b].size() + step)
+        .to(torch::kCPU).clone());
+    }
+  }
+  const auto captures = runner.capture_count();
+  for (const std::vector<size_t>& order : {std::vector<size_t>{0, 1},
+                                         std::vector<size_t>{1, 0, 1}}) {
+    std::vector<std::vector<int64_t>> batch;
+    for (auto b : order) {
+      batch.push_back(prompts[b]);
+    }
+    runner.reset();
+    auto actual = runner.prefill(batch);
+    EXPECT_THROW(runner.decode(1, 0), c10::Error);
+    EXPECT_THROW(runner.decode(std::vector<int64_t>{1}, std::vector<int64_t>{0}), c10::Error);
+    for (size_t step = 0; step <= forced[0].size(); ++step) {
+      ASSERT_EQ(actual.size(0), order.size());
+      ASSERT_EQ(actual.size(1), 1);
+      for (size_t row = 0; row < order.size(); ++row) {
+        auto a = actual.narrow(0, row, 1).to(torch::kCPU).to(torch::kFloat32);
+        auto e = reference[order[row]][step].to(torch::kFloat32);
+        EXPECT_TRUE(torch::allclose(a, e, 0.03, 0.15))
+          << "row=" << row << " step=" << step
+          << " max_error=" << (a - e).abs().max().item<float>();
+      }
+      if (step < forced[0].size()) {
+        std::vector<int64_t> tokens, positions;
+        for (auto b : order) {
+          tokens.push_back(forced[b][step]);
+          positions.push_back(prompts[b].size() + step);
+        }
+        actual = runner.decode(tokens, positions);
+      }
+    }
+  }
+  runner.reset();
+  auto again = runner.prefill(prompts[0]).to(torch::kCPU);
+  EXPECT_TRUE(torch::equal(again, reference[0][0]));
+  again = runner.decode(forced[0][0], prompts[0].size()).to(torch::kCPU);
+  EXPECT_TRUE(torch::equal(again, reference[0][1]));
+  EXPECT_EQ(runner.capture_count(), captures);
+  EXPECT_THROW(runner.prefill(std::vector<std::vector<int64_t>>{{1}, {2}, {3}, {4}}), c10::Error);
+  EXPECT_THROW(runner.prefill(std::vector<std::vector<int64_t>>{{1}, {}}), c10::Error);
+}
 
 TEST_F(Qwen3StaticDecode, DevicePositionUpdatesTheRequestedSlot) {
   torch::NoGradGuard no_grad;
@@ -885,7 +948,7 @@ TEST_F(Qwen3StaticDecode, MatchesEagerAcrossPositionsAndStaleCacheTail) {
   }
 #if USE_NPU
   if (FLAGS_decode_graph) {
-    DecodeGraph graph(model, cache, 32);
+    DecodeGraph graph(model, 32);
     EXPECT_THROW(graph.forward(1, -1), c10::Error);
     EXPECT_THROW(graph.forward(1, 32), c10::Error);
     EXPECT_THROW(graph.forward(64, 3), c10::Error);
@@ -914,7 +977,7 @@ TEST_F(Qwen3StaticDecode, MatchesEagerAcrossPositionsAndStaleCacheTail) {
   }
 #else
   EXPECT_FALSE(DecodeGraph::supported());
-  EXPECT_THROW(DecodeGraph(model, cache, 32), c10::Error);
+  EXPECT_THROW(DecodeGraph(model, 32), c10::Error);
 #endif
   EXPECT_EQ(frequency_address, model.named_buffers()["model.rotary_emb.inv_freq"].data_ptr());
 }
@@ -1129,11 +1192,11 @@ TEST_F(Qwen3Batch, RejectsInvalidBatchShapes) {
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{}), c10::Error);
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{}, {}}), c10::Error);
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {}}), c10::Error);
-  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, std::vector<int64_t>(33, 2)}), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, std::vector<int64_t>(33, 2)}), std::length_error);
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}}), c10::Error);
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {64}}), c10::Error);
   EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {-1}}), c10::Error);
-  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {2}}, 1, 32), c10::Error);
+  EXPECT_THROW(batch->forward(std::vector<std::vector<int64_t>>{{1}, {2}}, 1, 32), std::length_error);
   auto options = torch::TensorOptions().dtype(torch::kInt64).device(device);
   auto ids = torch::zeros({2, 1}, options);
   DecodeContext context{torch::zeros({2}, options), 32};

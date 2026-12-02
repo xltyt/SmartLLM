@@ -34,7 +34,8 @@
 | 2026-11-26 | 增加profile |
 | 2026-11-27 | scatter_优化为npu_scatter_nd_update_ |
 | 2026-11-30 | qwen3计算层增加batch>1支持(等长) |
-| 2026-12-01 | batch>1支持不等长(padding) |
+| 2026-12-01 | batch>1支持不等长(padding,eager) |
 | 2026-12-01 | 网络请求改为异步返回 |
 | 2026-12-01 | 增加性能日志 |
 | 2026-12-01 | 修复"cann 9.0.0反复开启profiling后core"的问题 |
+| 2026-12-02 | runner/engine支持batch>1合并(eager) |

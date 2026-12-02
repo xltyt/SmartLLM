@@ -109,8 +109,12 @@ Engine::Engine(
   const std::string& device,
   int max_seq_len,
   bool decode_graph,
+  int max_batch_size,
   const std::string& profile_dir
   ) {
+  if (max_batch_size <= 0) {
+    throw std::invalid_argument("max_batch_size must be positive");
+  }
   std::promise<void> ready;
   auto initialized = ready.get_future();
   _thread = std::thread(
@@ -120,12 +124,13 @@ Engine::Engine(
     device,
     max_seq_len,
     decode_graph,
+    max_batch_size,
     profile_dir,
     std::move(ready)
     );
   try {
     initialized.get();
-    _stats_thread = std::thread(&Engine::log_stats, this, max_seq_len);
+    _stats_thread = std::thread(&Engine::log_stats, this, static_cast<int64_t>(max_seq_len) * max_batch_size);
   }
   catch (...) {
     {
@@ -189,7 +194,7 @@ void Engine::submit(const std::shared_ptr<Job>& job) {
   _condition.notify_one();
 }
 
-void Engine::log_stats(int max_seq_len) {
+void Engine::log_stats(int64_t kv_capacity) {
   auto previous = mycommon::getMilliTime();
   std::unique_lock<std::mutex> lock(_mutex);
   while (!_stats_condition.wait_for(lock, std::chrono::seconds(5), [this] { return _stopping; })) {
@@ -208,8 +213,8 @@ void Engine::log_stats(int max_seq_len) {
                 << "Engine stats: Avg prompt throughput: " << stats.prompt_tokens / seconds << " tokens/s, "
                 << "Avg generation throughput: " << stats.generation_tokens / seconds << " tokens/s, "
                 << "Running: " << stats.running << " reqs, Waiting: " << stats.waiting << " reqs, "
-                << "Active KV: " << stats.kv_tokens << "/" << max_seq_len << " tokens ("
-                << 100.0 * stats.kv_tokens / max_seq_len << "%)";
+                << "Active KV: " << stats.kv_tokens << "/" << kv_capacity << " tokens ("
+                << 100.0 * stats.kv_tokens / kv_capacity << "%)";
     }
     lock.lock();
   }
@@ -220,6 +225,7 @@ void Engine::run(
   std::string device,
   int max_seq_len,
   bool decode_graph,
+  int max_batch_size,
   std::string profile_dir,
   std::promise<void> ready
   ) {
@@ -250,7 +256,7 @@ void Engine::run(
     const auto dtype = torch::kHalf;
 #endif
     // These objects are destroyed on the inference thread before NPU finalization.
-    Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph);
+    Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size);
     QwenToken tokenizer(model_path);
     (void)runner.prefill({1});
     if (max_seq_len > 1) {
@@ -264,26 +270,35 @@ void Engine::run(
 #endif
     ready.set_value();
     while (true) {
-      std::shared_ptr<Job> job;
+      std::vector<std::shared_ptr<Job>> jobs;
       {
         std::unique_lock<std::mutex> lock(_mutex);
         _condition.wait(lock, [this] { return _stopping || !_jobs.empty(); });
         if (_jobs.empty()) {
           break;
         }
-        job = _jobs.front();
+        jobs.push_back(_jobs.front());
         _jobs.pop();
-        if (job->type == Job::Type::Generate) {
-          --_stats.waiting;
-          ++_stats.running;
+        if (jobs.front()->type == Job::Type::Generate) {
+          // Take only requests already queued. Profiling commands are FIFO barriers.
+          while (jobs.size() < static_cast<size_t>(max_batch_size) &&
+                 !_jobs.empty() &&
+                 _jobs.front()->type == Job::Type::Generate) {
+            jobs.push_back(_jobs.front());
+            _jobs.pop();
+          }
+          _stats.waiting -= jobs.size();
+          _stats.running += jobs.size();
           _stats.kv_tokens = 0;
         }
       }
+      const auto& job = jobs.front();
       Result result;
       std::exception_ptr error;
       try {
-        if (job->type == Job::Type::Generate) {
-          result = generate(runner, tokenizer, *job);
+        if (jobs.front()->type == Job::Type::Generate) {
+          generate(runner, tokenizer, max_seq_len, std::move(jobs));
+          continue;
         }
         else {
 #if USE_NPU
@@ -331,13 +346,6 @@ void Engine::run(
       catch (...) {
         error = std::current_exception();
       }
-      if (job->type == Job::Type::Generate) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        --_stats.running;
-        _stats.kv_tokens = 0;
-        _stats.had_request = true;
-      }
-      // Response handling must not terminate inference or complete a job twice.
       try {
         job->on_done(result, error);
       }
@@ -380,12 +388,8 @@ void Engine::run(
 #endif
 }
 
-Engine::Result Engine::generate(
-  Runner& runner,
-  QwenToken& tokenizer,
-  const Job& job
-  ) {
-  const auto& request = job.request;
+static std::vector<int64_t> prepare_prompt(
+    QwenToken& tokenizer, const Engine::Request& request, int64_t capacity) {
   if (request.max_tokens <= 0) {
     throw std::invalid_argument("max_tokens must be positive");
   }
@@ -396,50 +400,165 @@ Engine::Result Engine::generate(
   const std::string prompt = "<|im_start|>user\n" + request.prompt +
     "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
   auto ids = tokenizer.encode(prompt);
-  if (ids.empty() || ids.size() > static_cast<size_t>(runner.capacity()) ||
-      request.max_tokens - 1 > runner.capacity() - static_cast<int64_t>(ids.size())) {
+  if (ids.empty() || ids.size() > static_cast<size_t>(capacity) ||
+      request.max_tokens - 1 > capacity - static_cast<int64_t>(ids.size())) {
     throw std::invalid_argument("prompt and max_tokens exceed max_seq_len, or prompt is empty");
   }
-  runner.reset();
-  Result result;
-  result.prompt_tokens = ids.size();
-  result.finish_reason = "length";
-  std::vector<int64_t> input(ids.begin(), ids.end());
-  auto logits = runner.prefill(input);
-  std::string pending;
-  for (int step = 0; step < request.max_tokens; ++step) {
-    int64_t token = torch::argmax(logits.reshape({-1})).item<int64_t>();
-    ++result.completion_tokens;
+  return std::vector<int64_t>(ids.begin(), ids.end());
+}
+
+void Engine::generate(
+  Runner& runner,
+  QwenToken& tokenizer,
+  int max_seq_len,
+  std::vector<std::shared_ptr<Job>> jobs
+  ) {
+  auto complete_callback = [this](
+    const std::shared_ptr<Job>& job,
+    const Result& result,
+    std::exception_ptr error
+    ) {
     {
       std::lock_guard<std::mutex> lock(_mutex);
-      if (step == 0) {
-        _stats.prompt_tokens += ids.size();
+      --_stats.running;
+      if (_stats.running == 0) {
+        _stats.kv_tokens = 0;
       }
-      ++_stats.generation_tokens;
-      // argmax().item() above has waited for this token's model computation.
-      _stats.kv_tokens = ids.size() + step;
+      _stats.had_request = true;
     }
-    if (!request.ignore_eos && (token == 151643 || token == 151645)) {
-      result.finish_reason = "stop";
-      break;
+    try {
+      job->on_done(result, error);
     }
-    pending += tokenizer.decode({static_cast<size_t>(token)});
-    auto text = take_text(pending, false);
-    result.text += text;
-    if (!text.empty() && job.on_token && !job.on_token(text)) {
-      result.finish_reason = "cancelled";
-      return result;
+    catch (const std::exception& callback_error) {
+      LOG(ERROR) << "Engine completion callback: " << callback_error.what();
     }
-    if (step + 1 < request.max_tokens) {
-      logits = runner.decode(token, ids.size() + step);
+    catch (...) {
+      LOG(ERROR) << "Engine completion callback: unknown exception";
+    }
+  };
+
+  struct Row {
+    std::shared_ptr<Job> job;
+    Result result;
+    std::string pending;
+    bool finished = false;
+  };
+  std::vector<Row> rows;
+  std::vector<std::vector<int64_t>> prompts;
+  rows.reserve(jobs.size());
+  prompts.reserve(jobs.size());
+  for (const auto& job : jobs) {
+    try {
+      auto ids = prepare_prompt(tokenizer, job->request, max_seq_len);
+      Row row;
+      row.job = job;
+      row.result.prompt_tokens = ids.size();
+      row.result.finish_reason = "length";
+      prompts.push_back(std::move(ids));
+      rows.push_back(std::move(row));
+    }
+    catch (...) {
+      complete_callback(job, Result{}, std::current_exception());
     }
   }
-  auto text = take_text(pending, true);
-  result.text += text;
-  if (!text.empty() && job.on_token && !job.on_token(text)) {
-    result.finish_reason = "cancelled";
+  jobs.clear();
+  if (rows.empty()) {
+    return;
   }
-  return result;
+  try {
+    runner.reset();
+    auto logits = runner.prefill(prompts);
+    bool first_step = true;
+    while (true) {
+      // One device-to-host synchronization for the whole batch.
+      auto sampled = torch::argmax(logits, -1).to(torch::kCPU).contiguous().view({-1});
+      const auto* sampled_ids = sampled.data_ptr<int64_t>();
+      std::vector<int64_t> tokens(rows.size(), 0);
+      std::vector<int64_t> positions(rows.size(), 0);
+      size_t active = 0;
+      uint64_t generated = 0;
+      uint64_t prompt_tokens = 0;
+      int64_t kv_tokens = 0;
+      for (size_t b = 0; b < rows.size(); ++b) {
+        auto& row = rows[b];
+        if (row.finished) {
+          continue;
+        }
+        const int64_t token = sampled_ids[b];
+        ++row.result.completion_tokens;
+        ++generated;
+        if (first_step) {
+          prompt_tokens += row.result.prompt_tokens;
+        }
+        std::exception_ptr error;
+        try {
+          if (!row.job->request.ignore_eos && (token == 151643 || token == 151645)) {
+            row.result.finish_reason = "stop";
+            row.finished = true;
+          }
+          else {
+            row.pending += tokenizer.decode({static_cast<size_t>(token)});
+            auto text = take_text(row.pending, false);
+            row.result.text += text;
+            if (!text.empty() && row.job->on_token && !row.job->on_token(text)) {
+              row.result.finish_reason = "cancelled";
+              row.finished = true;
+            }
+          }
+          if (row.result.completion_tokens == row.job->request.max_tokens) {
+            row.finished = true;
+          }
+          if (row.finished) {
+            if (row.result.finish_reason != "cancelled") {
+              auto text = take_text(row.pending, true);
+              row.result.text += text;
+              if (!text.empty() && row.job->on_token && !row.job->on_token(text)) {
+                row.result.finish_reason = "cancelled";
+              }
+            }
+          }
+          else {
+            tokens[b] = token;
+            // Each row overwrites its padding starting at its true prompt length.
+            positions[b] = row.result.prompt_tokens + row.result.completion_tokens - 1;
+            kv_tokens += positions[b];
+            ++active;
+          }
+        }
+        catch (...) {
+          row.finished = true;
+          error = std::current_exception();
+        }
+        if (row.finished) {
+          complete_callback(row.job, row.result, error);
+          row.job.reset();
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _stats.prompt_tokens += prompt_tokens;
+        _stats.generation_tokens += generated;
+        _stats.kv_tokens = kv_tokens;
+        _stats.had_request = true;
+      }
+      if (active == 0) {
+        break;
+      }
+      first_step = false;
+      // Finished rows stay in this fixed batch as dummy rows; no slot refill.
+      logits = runner.decode(tokens, positions);
+    }
+  }
+  catch (...) {
+    auto error = std::current_exception();
+    for (auto& row : rows) {
+      if (!row.finished) {
+        row.finished = true;
+        complete_callback(row.job, row.result, error);
+        row.job.reset();
+      }
+    }
+  }
 }
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2025 All Rights Reserved
- * Last modified: 2026.12.01 15:48:59
+ * Last modified: 2026.12.02 00:29:59
  *
 \****************************************************/
 
@@ -413,6 +413,7 @@ int main(int argc, char *argv[]) {
       FLAGS_device,
       FLAGS_max_seq_len,
       FLAGS_decode_graph,
+      FLAGS_max_batch_size,
       FLAGS_profile_dir
       );
   }

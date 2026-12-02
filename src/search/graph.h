@@ -12,7 +12,6 @@
 #endif
 
 class Qwen3ForCausalLM;
-class KVCache;
 
 // One fixed context length, batch=1, serialized calls. Prefill remains eager.
 // Prepare weights/RoPE before first forward. Model/cache must outlive this object;
@@ -21,7 +20,7 @@ class KVCache;
 class DecodeGraph {
 public:
   static bool supported();
-  DecodeGraph(Qwen3ForCausalLM& model, KVCache& cache, int64_t context_len);
+  DecodeGraph(Qwen3ForCausalLM& model, int64_t context_len);
   ~DecodeGraph();
   DecodeGraph(const DecodeGraph&) = delete;
   DecodeGraph& operator=(const DecodeGraph&) = delete;
