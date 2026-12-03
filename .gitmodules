@@ -79,3 +79,6 @@
 [submodule "src/3rd_party/torch_npu/pkg"]
 	path = src/3rd_party/torch_npu/pkg
 	url = https://github.com/Ascend/pytorch
+[submodule "src/3rd_party/deepgemm/ascend"]
+	path = src/3rd_party/deepgemm/ascend
+	url = https://github.com/deepseek-ai/DeepGEMM-Ascend

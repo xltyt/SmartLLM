@@ -41,3 +41,4 @@
 | 2026-12-02 | runner/engine支持batch>1合并(eager,调度不均衡:8并发执行,Run/Wait交替等待) |
 | 2026-12-02 | batch>1支持graph |
 | 2026-12-02 | 拆分单元测试范围 |
+| 2026-12-03 | engine中prompt->ids改为submit时执行 |

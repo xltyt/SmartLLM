@@ -45,6 +45,7 @@ public:
     const std::string& profile_dir = ""
     );
   ~Engine();
+  // Prompt preparation may throw before enqueue; accepted jobs complete via on_done.
   void generate(const Request& request, CompletionCallback on_done, TokenCallback on_token = {});
   void start_profile(CompletionCallback on_done);
   void stop_profile(CompletionCallback on_done);
@@ -58,6 +59,7 @@ private:
     };
     Type type = Type::Generate;
     Request request;
+    std::vector<int64_t> prompt_ids;
     TokenCallback on_token;
     CompletionCallback on_done;
   };
@@ -66,7 +68,6 @@ private:
   void generate(
     Runner& runner,
     QwenToken& tokenizer,
-    int max_seq_len,
     std::vector<std::shared_ptr<Job>> jobs
     );
   void run(
@@ -88,6 +89,8 @@ private:
     int64_t kv_tokens = 0;
     bool had_request = false;
   };
+  const int _max_seq_len;
+  std::unique_ptr<QwenToken> _tokenizer;
   Stats _stats;
   std::mutex _mutex;
   std::condition_variable _condition;

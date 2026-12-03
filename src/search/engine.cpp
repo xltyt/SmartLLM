@@ -111,10 +111,11 @@ Engine::Engine(
   bool decode_graph,
   int max_batch_size,
   const std::string& profile_dir
-  ) {
+  ) : _max_seq_len(max_seq_len) {
   if (max_batch_size <= 0) {
     throw std::invalid_argument("max_batch_size must be positive");
   }
+  _tokenizer = std::make_unique<QwenToken>(model_path);
   std::promise<void> ready;
   auto initialized = ready.get_future();
   _thread = std::thread(
@@ -176,9 +177,32 @@ void Engine::stop_profile(CompletionCallback on_done) {
   submit(job);
 }
 
+static std::vector<int64_t> prepare_prompt(
+    QwenToken& tokenizer, const Engine::Request& request, int64_t capacity) {
+  if (request.max_tokens <= 0) {
+    throw std::invalid_argument("max_tokens must be positive");
+  }
+  if (request.prompt.empty()) {
+    throw std::invalid_argument("prompt must not be empty");
+  }
+  // Qwen3 single-turn chat template, enable_thinking=false.
+  const std::string prompt = "<|im_start|>user\n" + request.prompt +
+    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  auto ids = tokenizer.encode(prompt);
+  if (ids.empty() || ids.size() > static_cast<size_t>(capacity) ||
+      request.max_tokens - 1 > capacity - static_cast<int64_t>(ids.size())) {
+    throw std::invalid_argument("prompt and max_tokens exceed max_seq_len, or prompt is empty");
+  }
+  return std::vector<int64_t>(ids.begin(), ids.end());
+}
+
 void Engine::submit(const std::shared_ptr<Job>& job) {
   if (!job->on_done) {
     throw std::invalid_argument("Completion callback is required");
+  }
+  if (job->type == Job::Type::Generate) {
+    // Prepare IDs before enqueue; never hold the queue lock while encoding.
+    job->prompt_ids = prepare_prompt(*_tokenizer, job->request, _max_seq_len);
   }
   {
     std::lock_guard<std::mutex> lock(_mutex);
@@ -255,9 +279,9 @@ void Engine::run(
     }
     const auto dtype = torch::kHalf;
 #endif
-    // These objects are destroyed on the inference thread before NPU finalization.
+    // Runner is destroyed on the inference thread before NPU finalization.
     Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size);
-    QwenToken tokenizer(model_path);
+    auto& tokenizer = *_tokenizer;
     if (decode_graph) {
       // Capture every allowed batch before ready: requests only replay these graphs.
       for (int batch_size = 1; batch_size <= max_batch_size; ++batch_size) {
@@ -313,7 +337,7 @@ void Engine::run(
       std::exception_ptr error;
       try {
         if (jobs.front()->type == Job::Type::Generate) {
-          generate(runner, tokenizer, max_seq_len, std::move(jobs));
+          generate(runner, tokenizer, std::move(jobs));
           continue;
         }
         else {
@@ -404,29 +428,9 @@ void Engine::run(
 #endif
 }
 
-static std::vector<int64_t> prepare_prompt(
-    QwenToken& tokenizer, const Engine::Request& request, int64_t capacity) {
-  if (request.max_tokens <= 0) {
-    throw std::invalid_argument("max_tokens must be positive");
-  }
-  if (request.prompt.empty()) {
-    throw std::invalid_argument("prompt must not be empty");
-  }
-  // Qwen3 single-turn chat template, enable_thinking=false.
-  const std::string prompt = "<|im_start|>user\n" + request.prompt +
-    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-  auto ids = tokenizer.encode(prompt);
-  if (ids.empty() || ids.size() > static_cast<size_t>(capacity) ||
-      request.max_tokens - 1 > capacity - static_cast<int64_t>(ids.size())) {
-    throw std::invalid_argument("prompt and max_tokens exceed max_seq_len, or prompt is empty");
-  }
-  return std::vector<int64_t>(ids.begin(), ids.end());
-}
-
 void Engine::generate(
   Runner& runner,
   QwenToken& tokenizer,
-  int max_seq_len,
   std::vector<std::shared_ptr<Job>> jobs
   ) {
   auto complete_callback = [this](
@@ -465,7 +469,7 @@ void Engine::generate(
   prompts.reserve(jobs.size());
   for (const auto& job : jobs) {
     try {
-      auto ids = prepare_prompt(tokenizer, job->request, max_seq_len);
+      auto ids = std::move(job->prompt_ids);
       Row row;
       row.job = job;
       row.result.prompt_tokens = ids.size();
