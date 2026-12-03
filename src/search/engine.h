@@ -42,7 +42,8 @@ public:
     int max_seq_len,
     bool decode_graph,
     int max_batch_size = 1,
-    const std::string& profile_dir = ""
+    const std::string& profile_dir = "",
+    int tokenizer_slots = 128
     );
   ~Engine();
   // Prompt preparation may throw before enqueue; accepted jobs complete via on_done.

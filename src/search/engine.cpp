@@ -110,12 +110,13 @@ Engine::Engine(
   int max_seq_len,
   bool decode_graph,
   int max_batch_size,
-  const std::string& profile_dir
+  const std::string& profile_dir,
+  int tokenizer_slots
   ) : _max_seq_len(max_seq_len) {
   if (max_batch_size <= 0) {
     throw std::invalid_argument("max_batch_size must be positive");
   }
-  _tokenizer = std::make_unique<QwenToken>(model_path);
+  _tokenizer = std::make_unique<QwenToken>(model_path, tokenizer_slots);
   std::promise<void> ready;
   auto initialized = ready.get_future();
   _thread = std::thread(

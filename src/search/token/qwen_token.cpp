@@ -12,7 +12,7 @@
 #include <file_utils.h>
 #include <common.h>
 
-QwenToken::QwenToken(const std::string& dir) {
+QwenToken::QwenToken(const std::string& dir, int max_slots) {
   std::string tokenizer_file = dir + "/tokenizer.json";
   auto ranks = CoreBPE::data_gym_to_mergeable_bpe_ranks(tokenizer_file);
   int n_vocab = ranks.size();
@@ -51,7 +51,8 @@ QwenToken::QwenToken(const std::string& dir) {
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
     ranks,
     special_tokens,
-    n_vocab
+    n_vocab,
+    max_slots
     );
 }
 

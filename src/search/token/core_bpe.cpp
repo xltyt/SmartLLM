@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.08.15 17:27:33
+ * Last modified: 2026.12.03 20:36:00
  *
 \****************************************************/
 
@@ -42,9 +42,26 @@ std::string regex_escape(const std::string& text) {
   return result;
 }
 
+SlotAllocator::SlotAllocator(int capacity) :
+  _capacity(capacity),
+  _bitmap(capacity > 0 ? 1 + (capacity - 1) / 64 : 0) {
+
+  if (capacity <= 0) {
+    throw std::invalid_argument("Tokenizer slot capacity must be positive");
+  }
+  for (auto& word : _bitmap) {
+    word.store(0, std::memory_order_relaxed);
+  }
+  // Mark padding bits occupied: capacity need not be a multiple of 64.
+  const int remainder = capacity % 64;
+  if (remainder != 0) {
+    _bitmap.back().store(UINT64_MAX << remainder, std::memory_order_relaxed);
+  }
+}
+
 int SlotAllocator::allocate() {
-  for (int word = 0; word < NUM_WORDS; ++word) {
-    uint64_t old = bitmap_[word].load(std::memory_order_relaxed);
+  for (size_t word = 0; word < _bitmap.size(); ++word) {
+    uint64_t old = _bitmap[word].load(std::memory_order_relaxed);
 
     while (true) {
       // 这个 word 已经全部占用
@@ -58,7 +75,7 @@ int SlotAllocator::allocate() {
       uint64_t new_value = old | (1ULL << bit);
 
       // CAS：只有一个线程能成功
-      if (bitmap_[word].compare_exchange_weak(
+      if (_bitmap[word].compare_exchange_weak(
             old,
             new_value,
             std::memory_order_acquire,
@@ -78,7 +95,7 @@ void SlotAllocator::release(int index) {
   int word = index / 64;
   int bit  = index % 64;
 
-  bitmap_[word].fetch_and(
+  _bitmap[word].fetch_and(
       ~(1ULL << bit),
       std::memory_order_release);
 }
@@ -670,8 +687,9 @@ CoreBPE::HashMap<std::vector<uint8_t>, size_t> CoreBPE::load_tiktoken_bpe(const 
 CoreBPE::CoreBPE(
   const HashMap<std::vector<uint8_t>, size_t>& encoder,
   const StringMap<size_t>& special_tokens_encoder,
-  const std::string& pattern
-  ) {
+  const std::string& pattern,
+  int max_slots
+  ) : _slot(max_slots) {
   for (auto _ : encoder) {
     _encoder[std::string(_.first.begin(), _.first.end())] = _.second;
   }
@@ -701,9 +719,9 @@ CoreBPE::CoreBPE(
       throw std::invalid_argument("Invalid regex pattern[" + pattern + "] Error[" + std::string((char*)&buffer) + "]");
       //throw std::invalid_argument("Invalid regex pattern[" + pattern + "]");
     }
-    _regex_tls.resize(MAX_NUM_THREADS, nullptr);
-    _match_data_tls.resize(MAX_NUM_THREADS);
-    for (size_t i = 0; i < MAX_NUM_THREADS; ++i) {
+    _regex_tls.resize(static_cast<size_t>(_slot.capacity()), nullptr);
+    _match_data_tls.resize(static_cast<size_t>(_slot.capacity()));
+    for (size_t i = 0; i < static_cast<size_t>(_slot.capacity()); ++i) {
       _regex_tls[i] = pcre2_code_copy(regex);
       pcre2_jit_compile(_regex_tls[i], PCRE2_JIT_COMPLETE);
       _match_data_tls[i] = pcre2_match_data_create_from_pattern(_regex_tls[i], NULL);
@@ -740,9 +758,9 @@ CoreBPE::CoreBPE(
       //throw std::invalid_argument("Invalid special regex[" + special_pattern + "] Error[" + std::string((char*)buffer) + "]");
       throw std::invalid_argument("Invalid special regex[" + special_pattern + "]");
     }
-    _special_regex_tls.resize(MAX_NUM_THREADS, nullptr);
-    _special_match_data_tls.resize(MAX_NUM_THREADS);
-    for (size_t i = 0; i < MAX_NUM_THREADS; ++i) {
+    _special_regex_tls.resize(static_cast<size_t>(_slot.capacity()), nullptr);
+    _special_match_data_tls.resize(static_cast<size_t>(_slot.capacity()));
+    for (size_t i = 0; i < static_cast<size_t>(_slot.capacity()); ++i) {
       _special_regex_tls[i] = pcre2_code_copy(special_regex);
       pcre2_jit_compile(_special_regex_tls[i], PCRE2_JIT_COMPLETE);
       _special_match_data_tls[i] = pcre2_match_data_create_from_pattern(_special_regex_tls[i], NULL);
@@ -882,6 +900,11 @@ std::pair<std::vector<size_t>, size_t> CoreBPE::_encode_native(
     LOG(INFO) << "CoreBPE::_encode_native Allocate Index Failed";
     return {std::vector<size_t>(), -1};
   }
+  struct SlotGuard {
+    SlotAllocator& allocator;
+    int index;
+    ~SlotGuard() { allocator.release(index); }
+  } guard{_slot, slot_index};
   pcre2_code* special_regex = _special_regex_tls[slot_index];
   pcre2_code* normal_regex = _regex_tls[slot_index];
   pcre2_match_data* match_data = _match_data_tls[slot_index];
@@ -1024,7 +1047,6 @@ std::pair<std::vector<size_t>, size_t> CoreBPE::_encode_native(
   
   // last_piece_token_len is how many tokens came from the last regex split. This is used
   // for determining unstable tokens, since you can't merge across (stable) regex splits
-  _slot.release(slot_index);
   return {ret, last_piece_token_len};
 }
 

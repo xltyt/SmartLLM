@@ -7,6 +7,9 @@
 
 #include <bvar/bvar.h>
 #include <brpc/server.h>
+#include <brpc/details/usercode_backup_pool.h>
+#include <bthread/bthread.h>
+#include <algorithm>
 #include <brpc/restful.h>
 #include <glog/logging.h>
 #include <search.pb.h>
@@ -406,6 +409,25 @@ int main(int argc, char *argv[]) {
     LOG(ERROR) << "--model_path is required";
     return 1;
   }
+  // Configure the worker limit before constructing tokenizer workspaces.
+  brpc::ServerOptions options;
+  const int backup_workers = brpc::FLAGS_usercode_in_pthread ?
+    brpc::FLAGS_usercode_backup_threads : 0;
+  const int worker_limit = std::max(bthread_getconcurrency(),
+    std::max(options.num_threads + backup_workers, BTHREAD_MIN_CONCURRENCY));
+  if (bthread_setconcurrency(worker_limit) != 0) {
+    LOG(ERROR) << "Cannot configure brpc worker limit: " << worker_limit;
+    return 1;
+  }
+  const int max_workers = bthread_getconcurrency();
+  // Server::Start adds backup_workers in pthread mode; keep the same limit.
+  options.num_threads = max_workers - backup_workers;
+  // Backup pthreads are separate from the bthread worker pool.
+  const int encoding_workers = max_workers + backup_workers;
+  const int tokenizer_slots = encoding_workers + 8;
+  LOG(INFO) << "brpc worker limit=" << max_workers
+            << ", backup workers=" << backup_workers
+            << ", tokenizer slots=" << tokenizer_slots;
   std::unique_ptr<Engine> engine;
   try {
     engine = std::make_unique<Engine>(
@@ -414,7 +436,8 @@ int main(int argc, char *argv[]) {
       FLAGS_max_seq_len,
       FLAGS_decode_graph,
       FLAGS_max_batch_size,
-      FLAGS_profile_dir
+      FLAGS_profile_dir,
+      tokenizer_slots
       );
   }
   catch (const std::exception& error) {
@@ -434,8 +457,7 @@ int main(int argc, char *argv[]) {
 
   std::string http_ip_port = mycommon::str_format("%s:%d", FLAGS_ipv6 ? "[::0]" : "0.0.0.0", FLAGS_http_port);
 
-  // Start the server.
-  brpc::ServerOptions options;
+  // Start the server with the worker configuration used by the tokenizer.
   //options.internal_port = FLAGS_http_monitor_port;
   //options.idle_timeout_sec = FLAGS_idle_timeout_s;
   //options.mutable_ssl_options()->default_cert.certificate = FLAGS_certificate;

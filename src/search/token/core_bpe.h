@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.08.15 16:53:31
+ * Last modified: 2026.12.03 20:36:01
  *
 \****************************************************/
 
@@ -21,11 +21,14 @@
 std::string regex_escape(const std::string& text);
 
 class SlotAllocator {
-  static constexpr int NUM_SLOTS = 128;
-  static constexpr int NUM_WORDS = NUM_SLOTS / 64;
-  std::atomic<uint64_t> bitmap_[NUM_WORDS]{};
+  const int _capacity;
+  std::vector<std::atomic<uint64_t>> _bitmap;
 
 public:
+  explicit SlotAllocator(int capacity = 128);
+  int capacity() const {
+    return _capacity;
+  }
   // 返回第一个空闲 slot，失败返回 -1
   int allocate();
   void release(int index);
@@ -89,7 +92,8 @@ public:
   CoreBPE(
     const HashMap<std::vector<uint8_t>, size_t>& encoder,
     const StringMap<size_t>& special_tokens_encoder,
-    const std::string& pattern
+    const std::string& pattern,
+    int max_slots = 128
     );
   virtual ~CoreBPE();
     

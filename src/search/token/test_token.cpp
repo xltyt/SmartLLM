@@ -114,6 +114,39 @@ void RunMulti(const std::vector<REQ>& lines, int cpu_count, std::function<void(c
   }
 }
 
+TEST(TokenSlots, ExactCapacityAndReuse) {
+  for (int capacity : {1, 63, 64, 65, 128, 193, 201, 264}) {
+    SlotAllocator slots(capacity);
+    EXPECT_EQ(slots.capacity(), capacity);
+    for (int i = 0; i < capacity; ++i) {
+      ASSERT_EQ(slots.allocate(), i) << "capacity=" << capacity;
+    }
+    EXPECT_EQ(slots.allocate(), -1);
+    for (int i = 0; i < capacity; i += 3) slots.release(i);
+    for (int i = 0; i < capacity; i += 3) EXPECT_EQ(slots.allocate(), i);
+    EXPECT_EQ(slots.allocate(), -1);
+    for (int i = 0; i < capacity; ++i) slots.release(i);
+    for (int i = 0; i < capacity; ++i) EXPECT_EQ(slots.allocate(), i);
+    EXPECT_EQ(slots.allocate(), -1);
+  }
+}
+
+TEST(TokenSlots, RejectInvalidCapacity) {
+  EXPECT_THROW(SlotAllocator(0), std::invalid_argument);
+  EXPECT_THROW(SlotAllocator(-1), std::invalid_argument);
+}
+
+TEST(TokenSlots, EncodingExceptionReturnsSlot) {
+  CoreBPE::HashMap<std::vector<uint8_t>, size_t> ranks;
+  ranks[std::vector<uint8_t>{'a'}] = 0;
+  CoreBPE::StringMap<size_t> special{{"<s>", 1}};
+  CoreBPE encoder(ranks, special, "[a-z]+", 1);
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_THROW(encoder.encode("bb", {}), std::runtime_error);
+    EXPECT_EQ(encoder.encode("a", {}), std::vector<size_t>{0});
+  }
+}
+
 TEST(Token, Utf8) {
   {
     std::vector<uint32_t> ids = CoreBPE::decode_utf8("Ġ");

@@ -299,6 +299,9 @@ $(OBJS_DIR)/engine.o: engine.h runner.h graph.h token/qwen_token.h
 $(OBJS_DIR)/main.o: engine.h flags.h
 $(OBJS_DIR)/flags.o: flags.h
 
+# Tokenizer constructor signatures and slot layout are shared with test callers.
+$(OBJS_DIR)/engine.o $(OBJS_DIR)/token/core_bpe.o $(OBJS_DIR)/token/tiktoken.o $(OBJS_DIR)/token/qwen_token.o $(OBJS_DIR)/token/test_token.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/model/qwen3/test_qwen3.o: token/core_bpe.h token/tiktoken.h token/qwen_token.h
+
 $(OBJS_DIR)/%.o:%.cpp
 	@mkdir -p $(shell dirname $@)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@

@@ -12,7 +12,7 @@
 
 class QwenToken {
 public:
-  QwenToken(const std::string& dir);
+  QwenToken(const std::string& dir, int max_slots = 128);
   virtual ~QwenToken();
 
 public:
