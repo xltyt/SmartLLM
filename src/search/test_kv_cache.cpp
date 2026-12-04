@@ -131,6 +131,34 @@ TEST_F(KVCacheTest, IndependentBatchPositions) {
     EXPECT_EQ(actual.first[b].select(1, b == 0 ? 6 : 1).abs().sum().item<float>(), 0);
   }
 }
+TEST_F(KVCacheTest, SlotResetAndRangeDoNotTouchNeighbors) {
+  torch::NoGradGuard no_grad;
+  KVCache cache(1, 3, 2, 8, 8, torch::kBFloat16, device);
+  auto options = torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  auto key = torch::arange(96, options).view({3, 2, 2, 8}) + 1;
+  auto value = key + 100;
+  auto all = cache.update(0, key, value, 0);
+  cache.reset_slots(1, 1);
+  EXPECT_TRUE(torch::equal(all.first[0], key[0]));
+  EXPECT_TRUE(torch::equal(all.first[2], key[2]));
+  EXPECT_EQ(all.first[1].abs().sum().item<float>(), 0);
+  cache.set_batch_range(1, 1);
+  auto replacement = torch::full({1, 2, 1, 8}, 7, options);
+  (void)cache.update(0, replacement, replacement + 100, 0);
+  EXPECT_TRUE(torch::equal(all.first[1].narrow(1, 0, 1), replacement[0]));
+  EXPECT_TRUE(torch::equal(all.first[0], key[0]));
+  EXPECT_TRUE(torch::equal(all.second[2], value[2]));
+  cache.set_batch_size(3);
+  auto positions = torch::tensor({2, 1, 3}, torch::TensorOptions().dtype(torch::kInt64).device(device));
+  auto decoded = torch::full({3, 2, 1, 8}, 9, options);
+  auto actual = cache.update_static(0, decoded, decoded + 100, DecodeContext{positions, 8});
+  EXPECT_TRUE(torch::equal(actual.first[0].select(1, 2), decoded[0].squeeze(1)));
+  EXPECT_TRUE(torch::equal(actual.first[1].select(1, 1), decoded[1].squeeze(1)));
+  EXPECT_TRUE(torch::equal(actual.first[2].select(1, 3), decoded[2].squeeze(1)));
+  EXPECT_THROW(cache.set_batch_range(2, 2), c10::Error);
+  EXPECT_THROW(cache.reset_slots(-1, 1), c10::Error);
+}
+
 #endif
 
 int main(int argc, char *argv[]) {

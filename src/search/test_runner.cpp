@@ -482,6 +482,94 @@ TEST_F(RunnerBatchTest, RunnerBatchesMatchSingleRowsAndReuseGraph) {
   EXPECT_THROW(runner.prefill(std::vector<std::vector<int64_t>>{{1}, {2}, {3}, {4}, {5}}), c10::Error);
   EXPECT_THROW(runner.prefill(std::vector<std::vector<int64_t>>{{1}, {}}), c10::Error);
 }
+TEST_F(RunnerBatchTest, SlotPrefillPreservesActiveRowsAndReusesGraphs) {
+  torch::NoGradGuard no_grad;
+  const char* name = std::getenv("MODEL_NAME");
+  std::string path = std::string("/data/") + (name ? name : "Qwen3-0.6B");
+#if USE_NPU
+  const auto dtype = torch::kBFloat16;
+#else
+  const auto dtype = torch::kHalf;
+#endif
+  Runner runner(path, device, dtype, 32, FLAGS_decode_graph, 4);
+  // Capture all batch sizes with prefix slots, as service startup does.
+  for (int b = 1; b <= 4; ++b) {
+    (void)runner.prefill(std::vector<std::vector<int64_t>>(b, {1}));
+    (void)runner.decode(std::vector<int64_t>(b, 2), std::vector<int64_t>(b, 1));
+  }
+  const auto captures = runner.capture_count();
+  EXPECT_EQ(captures, FLAGS_decode_graph ? 4 : 0);
+  const std::vector<std::vector<int64_t>> prompts{{1, 4, 9}, {2, 5, 8, 11, 14}, {6}, {7, 12, 17, 22}};
+  std::vector<std::vector<int64_t>> forced(4);
+  std::vector<std::vector<torch::Tensor>> expected(4);
+  for (int request = 0; request < 4; ++request) {
+    runner.reset();
+    expected[request].push_back(runner.prefill(prompts[request]).cpu().clone());
+    for (int step = 0; step < 6; ++step) {
+      int64_t token = 1 + (request * 13 + step * 7) % 63;
+      forced[request].push_back(token);
+      expected[request].push_back(runner.decode(token, prompts[request].size() + step).cpu().clone());
+    }
+  }
+  auto check = [&](const torch::Tensor& actual, int slot, int request, int step) {
+    auto a = actual.narrow(0, slot, 1).cpu().to(torch::kFloat32);
+    auto e = expected[request][step].to(torch::kFloat32);
+    EXPECT_TRUE(torch::allclose(a, e, 0.03, 0.15))
+      << "slot=" << slot << " request=" << request << " step=" << step
+      << " max_error=" << (a - e).abs().max().item<float>();
+  };
+  runner.reset();
+  auto logits = runner.prefill_slots({prompts[0], prompts[2]}, 0);
+  check(logits, 0, 0, 0);
+  check(logits, 1, 2, 0);
+  logits = runner.decode_slots({forced[0][0], forced[2][0]}, {3, 1});
+  check(logits, 0, 0, 1);
+  check(logits, 1, 2, 1);
+
+  // A late arrival in slot 3 must not overwrite the old requests in slots 0/1.
+  logits = runner.prefill_slots({prompts[1]}, 3);
+  check(logits, 0, 1, 0);
+  logits = runner.decode_slots({forced[0][1], forced[2][1], 0, forced[1][0]}, {4, 2, 0, 5});
+  check(logits, 0, 0, 2);
+  check(logits, 1, 2, 2);
+  check(logits, 3, 1, 1);
+
+  // Reuse slot 1 while slots 0 and 3 remain active; invalid admission is harmless.
+  logits = runner.prefill_slots({prompts[3]}, 1);
+  check(logits, 0, 3, 0);
+  EXPECT_THROW(runner.prefill_slots({{}}, 1), c10::Error);
+  EXPECT_THROW(runner.prefill_slots({{999999}}, 1), c10::Error);
+  EXPECT_THROW(runner.prefill_slots({prompts[2]}, -1), c10::Error);
+  EXPECT_THROW(runner.prefill_slots({prompts[2]}, 4), c10::Error);
+  EXPECT_THROW(runner.prefill_slots({prompts[2], prompts[2]}, 3), c10::Error);
+  EXPECT_THROW(runner.decode_slots({}, {}), c10::Error);
+  logits = runner.decode_slots({forced[0][2], forced[3][0], 0, forced[1][1]}, {5, 4, 0, 6});
+  check(logits, 0, 0, 3);
+  check(logits, 1, 3, 1);
+  check(logits, 3, 1, 2);
+
+  // Fill an interior dummy row, then shrink and grow the decode prefix again.
+  logits = runner.prefill_slots({prompts[2]}, 2);
+  check(logits, 0, 2, 0);
+  logits = runner.decode_slots({forced[0][3], forced[3][1], forced[2][0], forced[1][2]}, {6, 5, 1, 7});
+  check(logits, 0, 0, 4);
+  check(logits, 1, 3, 2);
+  check(logits, 2, 2, 1);
+  check(logits, 3, 1, 3);
+  logits = runner.decode_slots({forced[0][4], forced[3][2]}, {7, 6});
+  check(logits, 0, 0, 5);
+  check(logits, 1, 3, 3);
+  logits = runner.prefill_slots({prompts[2], prompts[1]}, 2);
+  check(logits, 0, 2, 0);
+  check(logits, 1, 1, 0);
+  logits = runner.decode_slots({forced[0][5], forced[3][3], forced[2][0], forced[1][0]}, {8, 7, 1, 5});
+  check(logits, 0, 0, 6);
+  check(logits, 1, 3, 4);
+  check(logits, 2, 2, 1);
+  check(logits, 3, 1, 1);
+  EXPECT_EQ(runner.capture_count(), captures);
+}
+
 #endif
 
 int main(int argc, char *argv[]) {

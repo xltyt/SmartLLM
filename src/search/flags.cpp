@@ -24,7 +24,7 @@ DEFINE_string(device, "cuda:0", "Inference device");
 DEFINE_string(device, "cpu", "Inference device");
 #endif
 DEFINE_int32(max_seq_len, 2048, "KV cache capacity per request");
-DEFINE_int32(max_batch_size, 1, "Maximum queued requests merged into a fixed batch (CPU/NPU)");
+DEFINE_int32(max_batch_size, 1, "Maximum active requests for continuous batching (CPU/NPU)");
 DEFINE_bool(decode_graph, false, "Use NPU graph for decode");
 DEFINE_string(profile_dir, "", "NPU profiling output directory; empty disables profiling");
 

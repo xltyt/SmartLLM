@@ -43,3 +43,4 @@
 | 2026-12-02 | 拆分单元测试范围 |
 | 2026-12-03 | engine中prompt->ids改为submit时执行 |
 | 2026-12-03 | tokenizer的槽位支持动态设置 |
+| 2026-12-04 | continuous batching V1: prefill/decode分队列执行,先对新请求执行prefill(max_batch_size不够就排队),再对活跃请求执行decode |

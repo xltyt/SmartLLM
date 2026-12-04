@@ -19,16 +19,33 @@ make -C src
 | 2026-11-11 | 融合: qkv融合的拷贝 | 18.4(性能波动) | 16.2 | 1087 | 61.9 |
 | 2026-11-20 | kv形状固定 | 17.6 | 13.5 | 1136.4 | 74.1 |
 | 2026-11-24 | decode支持graph | 18.6 | 8.4 | 1075.3 | 119.2 |
-| **2026-11-26** | graph + KV 按行更新，替换为 `npu_scatter_nd_update_` | 18.6 | 4.02 | 1075.3 | 249.06 |
+| 2026-11-26 | graph + KV 按行更新，替换为 `npu_scatter_nd_update_` | 18.6 | 4.02 | 1075.3 | 249.06 |
+| **2026-12-04** | graph + continuous batching | 19.71 | 4.23 | - | 236.48 |
 
-# Perf(HTTP, SmartLLM / vLLM-Ascend, 910B2)
+# Perf(HTTP, SmartLLM / vLLM-Ascend, 910B2, Qwen3-0.6B)
 
-| Date | Model | 实现 | 优化阶段 | CANN | 预热/测量 | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) |
-|------|------|------|------|------|------|------|------|------|------|
-| 2026-11-26 | Qwen3-0.6B | SmartLLM | Graph 基线，KV 使用 `scatter_` | 9.0.0 | 2/5 | 23.19 | 8.62 | 22080.4 | 116.02 |
-| 2026-11-26 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 | 9.0.0 | 2/5 | 19.99 | 4.18 | 25615.2 | 239.42 |
-| 2026-11-26 | Qwen3-0.6B | vLLM-Ascend | Graph 参考基线 | 9.2.0 | 2/5 | 68.31 | 10.22 | 7495.1 | 97.83 |
-| 2026-11-26 | Qwen3-4B | SmartLLM | Graph 基线，KV 使用 `scatter_` | 9.0.0 | 2/3 | 38.19 | 17.01 | 13407.0 | 58.77 |
-| 2026-11-26 | Qwen3-4B | SmartLLM | Graph + scatter 按行更新 | 9.0.0 | 2/3 | 38.47 | 11.00 | 13308.4 | 90.91 |
-| 2026-11-25 | Qwen3-4B | vLLM-Ascend | Graph 参考基线 | 9.2.0 | 3/10 | 79.38 | 10.88 | 6450.0 | 91.95 |
+| Date | Model | 实现 | 优化阶段 | Batch/并发 | CANN | 预热/测量（轮） | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
+|------|------|------|------|------|------|------|------|------|------|------|------|
+| 2026-11-26 | Qwen3-0.6B | SmartLLM | Graph 基线，KV 使用 `scatter_` | 1 | 9.0.0 | 2/5 | 23.19 | 8.62 | 22080.4 | 116.02 | — |
+| 2026-11-26 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 | 1 | 9.0.0 | 2/5 | 19.99 | 4.18 | 25615.2 | 239.42 | — |
+| 2026-11-26 | Qwen3-0.6B | vLLM-Ascend | Graph 参考基线 | 1 | 9.2.0 | 2/5 | 68.31 | 10.22 | 7495.1 | 97.83 | — |
+| 2026-12-04 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 + continuous batching | 1 | 9.0.0 | 3/10 | 19.71 | 4.23 | 25976.5 | 236.48 | 235.0 |
+| 2026-12-03 | Qwen3-0.6B | vLLM-Ascend | Graph + continuous batching | 1 | 9.2.0 | 3/10 | 66.52 | 10.42 | 7697.3 | 95.97 | 95.1 |
+| 2026-12-04 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 + continuous batching | 4 | 9.0.0 | 2×(3/10) | 44.10 | 5.89 | 11609.3 | 169.66 | 672.1 |
+| 2026-12-03 | Qwen3-0.6B | vLLM-Ascend | Graph + continuous batching | 4 | 9.2.0 | 3/10 | 124.09 | 10.50 | 4126.2 | 95.21 | 372.4 |
+| 2026-12-04 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 + continuous batching | 8 | 9.0.0 | 2×(3/10) | 56.87 | 7.16 | 9002.3 | 139.65 | 1103.0 |
+| 2026-12-03 | Qwen3-0.6B | vLLM-Ascend | Graph + continuous batching | 8 | 9.2.0 | 3/10 | 131.42 | 10.76 | 3895.9 | 92.97 | 727.9 |
 
+# Perf(HTTP, SmartLLM / vLLM-Ascend, 910B2, Qwen3-4B)
+
+| Date | Model | 实现 | 优化阶段 | Batch/并发 | CANN | 预热/测量（轮） | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
+|------|------|------|------|------|------|------|------|------|------|------|------|
+| 2026-11-26 | Qwen3-4B | SmartLLM | Graph 基线，KV 使用 `scatter_` | 1 | 9.0.0 | 2/3 | 38.19 | 17.01 | 13407.0 | 58.77 | — |
+| 2026-11-26 | Qwen3-4B | SmartLLM | Graph + scatter 按行更新 | 1 | 9.0.0 | 2/3 | 38.47 | 11.00 | 13308.4 | 90.91 | — |
+| 2026-11-25 | Qwen3-4B | vLLM-Ascend | Graph 参考基线 | 1 | 9.2.0 | 3/10 | 79.38 | 10.88 | 6450.0 | 91.95 | — |
+| 2026-12-04 | Qwen3-4B | SmartLLM | Graph + scatter 按行更新 + continuous batching（双队列） | 1 | 9.0.0 | 3/10 | 38.71 | 10.97 | 13226.7 | 91.16 | 90.7 |
+| 2026-12-04 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching | 1 | 9.2.0 | 3/10 | 85.20 | 11.22 | 6009.3 | 89.12 | 88.1 |
+| 2026-12-04 | Qwen3-4B | SmartLLM | Graph + scatter 按行更新 + continuous batching（双队列） | 4 | 9.0.0 | 3/10 | 113.35 | 13.08 | 4516.9 | 76.45 | 301.3 |
+| 2026-12-04 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching | 4 | 9.2.0 | 3/10 | 154.56 | 11.72 | 3312.6 | 85.36 | 332.5 |
+| 2026-12-04 | Qwen3-4B | SmartLLM | Graph + scatter 按行更新 + continuous batching（双队列） | 8 | 9.0.0 | 3/10 | 174.59 | 14.57 | 2932.5 | 68.65 | 537.7 |
+| 2026-12-04 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching | 8 | 9.2.0 | 3/10 | 218.53 | 12.01 | 2342.9 | 83.26 | 644.6 |

@@ -47,6 +47,9 @@ public:
 
   // Change active rows between requests without reallocating captured storage.
   void set_batch_size(int64_t batch_size);
+  // Eager prefill can select free slots without changing other requests.
+  void set_batch_range(int64_t first_slot, int64_t batch_size);
+  void reset_slots(int64_t first_slot, int64_t batch_size);
 
   // Single-token decode with a fixed-size read view. Keep context_len fixed
   // across replays and update the contents of the same device position tensor.
@@ -61,6 +64,7 @@ public:
   
 private:
   int64_t _batch_size = 0;
+  int64_t _first_slot = 0;
   int _num_layers = 0;
   int _max_seq_len = 0;
   // All Layer pre-allocated tensor buffer: [batch, num_kv_heads, max_seq_len, head_dim]

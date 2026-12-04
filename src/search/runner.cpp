@@ -148,6 +148,45 @@ torch::Tensor Runner::decode(
   return _model->forward_static_decode(ids, DecodeContext{pos, _max_seq_len});
 }
 
+
+torch::Tensor Runner::prefill_slots(
+  const std::vector<std::vector<int64_t>>& input_ids,
+  int64_t first_slot
+  ) {
+  TORCH_CHECK(first_slot >= 0 && first_slot < _max_batch_size &&
+              !input_ids.empty() && input_ids.size() <= static_cast<size_t>(_max_batch_size - first_slot),
+              "Prefill slots exceed Runner max batch size");
+  for (const auto& row : input_ids) {
+    TORCH_CHECK(!row.empty() && row.size() <= static_cast<size_t>(_max_seq_len),
+                "Prompt must be nonempty and fit in the KV cache");
+    for (int64_t token : row) {
+      TORCH_CHECK(token >= 0 && token < _vocab_size, "Prompt token is outside the vocabulary");
+    }
+  }
+  _kv_cache->reset_slots(first_slot, input_ids.size());
+  _kv_cache->set_batch_range(first_slot, input_ids.size());
+  try {
+    auto logits = _model->forward(input_ids, 1, 0);
+    _kv_cache->set_batch_size(_batch_size);
+    return logits;
+  }
+  catch (...) {
+    _kv_cache->set_batch_size(_batch_size);
+    throw;
+  }
+}
+
+torch::Tensor Runner::decode_slots(
+  const std::vector<int64_t>& token_ids,
+  const std::vector<int64_t>& positions
+  ) {
+  TORCH_CHECK(!token_ids.empty() && token_ids.size() <= static_cast<size_t>(_max_batch_size) &&
+              positions.size() == token_ids.size(), "Invalid decode slot count");
+  _batch_size = token_ids.size();
+  _kv_cache->set_batch_size(_batch_size);
+  return decode(token_ids, positions);
+}
+
 void Runner::reset() {
   _kv_cache->reset();
 }

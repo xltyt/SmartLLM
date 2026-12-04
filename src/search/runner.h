@@ -8,7 +8,7 @@
 #include "model/qwen3/qwen3.h"
 #include "graph.h"
 
-// Fixed batches, serialized calls on one execution stream. The caller initializes
+// Fixed KV slots, serialized calls on one execution stream. The caller initializes
 // the device runtime before construction and finalizes it after destruction.
 // Sampling and the generation loop remain with the caller.
 class Runner {
@@ -37,7 +37,13 @@ public:
     const std::vector<int64_t>& token_ids,
     const std::vector<int64_t>& positions
     );
-  // Call between requests. Keeps weights, buffers and any captured graph.
+  // Prefill consecutive free slots; other slots and captured graphs stay intact.
+  torch::Tensor prefill_slots(const std::vector<std::vector<int64_t>>& input_ids,
+                              int64_t first_slot);
+  // Decode the prefix through the highest occupied slot. Holes use dummy inputs.
+  torch::Tensor decode_slots(const std::vector<int64_t>& token_ids,
+                             const std::vector<int64_t>& positions);
+  // Reset all slots only when no requests are active. Keeps captured graphs.
   void reset();
 
   bool graph_enabled() const;

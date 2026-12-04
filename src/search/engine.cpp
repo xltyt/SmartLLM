@@ -2,6 +2,7 @@
 #include "runner.h"
 #include "token/qwen_token.h"
 #include <timer.h>
+#include <algorithm>
 #include <stdexcept>
 #include <cstdlib>
 #include <chrono>
@@ -210,7 +211,7 @@ void Engine::submit(const std::shared_ptr<Job>& job) {
     if (_stopping) {
       throw std::runtime_error("Engine is stopping");
     }
-    _jobs.push(job);
+    _prefill.push(job);
     if (job->type == Job::Type::Generate) {
       ++_stats.waiting;
       _stats.had_request = true;
@@ -311,78 +312,81 @@ void Engine::run(
 #endif
     ready.set_value();
     while (true) {
-      std::vector<std::shared_ptr<Job>> jobs;
+      std::vector<std::shared_ptr<Job>> prefill_jobs;
+      std::shared_ptr<Job> control_job;
       {
         std::unique_lock<std::mutex> lock(_mutex);
-        _condition.wait(lock, [this] { return _stopping || !_jobs.empty(); });
-        if (_jobs.empty()) {
+        _condition.wait(lock, [this] {
+          return _stopping || !_prefill.empty() || !_decode.empty();
+        });
+        if (_prefill.empty() && _decode.empty()) {
           break;
         }
-        jobs.push_back(_jobs.front());
-        _jobs.pop();
-        if (jobs.front()->type == Job::Type::Generate) {
-          // Take only requests already queued. Profiling commands are FIFO barriers.
-          while (jobs.size() < static_cast<size_t>(max_batch_size) &&
-                 !_jobs.empty() &&
-                 _jobs.front()->type == Job::Type::Generate) {
-            jobs.push_back(_jobs.front());
-            _jobs.pop();
+        if (!_prefill.empty() && _prefill.front()->type != Job::Type::Generate) {
+          // A control command waits for decode to drain and blocks later jobs.
+          if (_decode.empty()) {
+            control_job = _prefill.front();
+            _prefill.pop();
           }
-          _stats.waiting -= jobs.size();
-          _stats.running += jobs.size();
-          _stats.kv_tokens = 0;
+        }
+        else {
+          while (prefill_jobs.size() + _decode.size() < static_cast<size_t>(max_batch_size) &&
+                 !_prefill.empty() && _prefill.front()->type == Job::Type::Generate) {
+            prefill_jobs.push_back(_prefill.front());
+            _prefill.pop();
+          }
+          _stats.waiting -= prefill_jobs.size();
+          _stats.running += prefill_jobs.size();
         }
       }
-      const auto& job = jobs.front();
+      if (!control_job) {
+        generate(runner, tokenizer, max_batch_size, std::move(prefill_jobs));
+        continue;
+      }
+      const auto& job = control_job;
       Result result;
       std::exception_ptr error;
       try {
-        if (jobs.front()->type == Job::Type::Generate) {
-          generate(runner, tokenizer, std::move(jobs));
-          continue;
-        }
-        else {
 #if USE_NPU
-          if (profile_dir.empty()) {
-            throw std::invalid_argument("Profiling is disabled; set --profile_dir");
-          }
-          const bool start = job->type == Job::Type::StartProfile;
-          if (start == profiling) {
-            throw std::invalid_argument(start ? "Profiling is already active" : "Profiling is not active");
-          }
-          torch::npu::synchronize();
-          if (start && !profile_config) {
-            profile_config = init_profile(profile_dir, session_dir, preserve_profile_sigint);
-          }
-          aclError ret;
-          if (start) {
-            if (preserve_profile_sigint) {
-              struct sigaction saved{};
-              TORCH_CHECK(sigaction(SIGINT, nullptr, &saved) == 0, "Cannot save SIGINT handler");
-              ret = aclprofStart(profile_config);
-              TORCH_CHECK(sigaction(SIGINT, &saved, nullptr) == 0, "Cannot restore SIGINT handler");
-            }
-            else {
-              ret = aclprofStart(profile_config);
-            }
+        if (profile_dir.empty()) {
+          throw std::invalid_argument("Profiling is disabled; set --profile_dir");
+        }
+        const bool start = job->type == Job::Type::StartProfile;
+        if (start == profiling) {
+          throw std::invalid_argument(start ? "Profiling is already active" : "Profiling is not active");
+        }
+        torch::npu::synchronize();
+        if (start && !profile_config) {
+          profile_config = init_profile(profile_dir, session_dir, preserve_profile_sigint);
+        }
+        aclError ret;
+        if (start) {
+          if (preserve_profile_sigint) {
+            struct sigaction saved{};
+            TORCH_CHECK(sigaction(SIGINT, nullptr, &saved) == 0, "Cannot save SIGINT handler");
+            ret = aclprofStart(profile_config);
+            TORCH_CHECK(sigaction(SIGINT, &saved, nullptr) == 0, "Cannot restore SIGINT handler");
           }
           else {
-            ret = aclprofStop(profile_config);
+            ret = aclprofStart(profile_config);
           }
-          TORCH_CHECK(ret == ACL_SUCCESS, start ? "aclprofStart failed: " : "aclprofStop failed: ", ret);
-          profiling = start;
-          if (!start) {
-            const auto destroy_ret = aclprofDestroyConfig(profile_config);
-            profile_config = nullptr;
-            const auto finalize_ret = aclprofFinalize();
-            TORCH_CHECK(destroy_ret == ACL_SUCCESS, "aclprofDestroyConfig failed: ", destroy_ret);
-            TORCH_CHECK(finalize_ret == ACL_SUCCESS, "aclprofFinalize failed: ", finalize_ret);
-          }
-          result.profile_dir = start ? profile_dir : session_dir;
-#else
-          throw std::invalid_argument("Profiling requires an NPU build");
-#endif
         }
+        else {
+          ret = aclprofStop(profile_config);
+        }
+        TORCH_CHECK(ret == ACL_SUCCESS, start ? "aclprofStart failed: " : "aclprofStop failed: ", ret);
+        profiling = start;
+        if (!start) {
+          const auto destroy_ret = aclprofDestroyConfig(profile_config);
+          profile_config = nullptr;
+          const auto finalize_ret = aclprofFinalize();
+          TORCH_CHECK(destroy_ret == ACL_SUCCESS, "aclprofDestroyConfig failed: ", destroy_ret);
+          TORCH_CHECK(finalize_ret == ACL_SUCCESS, "aclprofFinalize failed: ", finalize_ret);
+        }
+        result.profile_dir = start ? profile_dir : session_dir;
+#else
+        throw std::invalid_argument("Profiling requires an NPU build");
+#endif
       }
       catch (...) {
         error = std::current_exception();
@@ -432,13 +436,12 @@ void Engine::run(
 void Engine::generate(
   Runner& runner,
   QwenToken& tokenizer,
-  std::vector<std::shared_ptr<Job>> jobs
+  int max_batch_size,
+  std::vector<std::shared_ptr<Job>> prefill_jobs
   ) {
-  auto complete_callback = [this](
-    const std::shared_ptr<Job>& job,
-    const Result& result,
-    std::exception_ptr error
-    ) {
+  uint64_t generated = 0;
+  uint64_t prompt_tokens = 0;
+  auto complete = [this](const std::shared_ptr<Job>& job, std::exception_ptr error) {
     {
       std::lock_guard<std::mutex> lock(_mutex);
       --_stats.running;
@@ -448,7 +451,7 @@ void Engine::generate(
       _stats.had_request = true;
     }
     try {
-      job->on_done(result, error);
+      job->on_done(job->result, error);
     }
     catch (const std::exception& callback_error) {
       LOG(ERROR) << "Engine completion callback: " << callback_error.what();
@@ -458,127 +461,160 @@ void Engine::generate(
     }
   };
 
-  struct Row {
-    std::shared_ptr<Job> job;
-    Result result;
-    std::string pending;
+  // A surviving request keeps its last token and position for the next decode.
+  auto process_token = [&](const std::shared_ptr<Job>& job, int64_t token) {
+    ++job->result.completion_tokens;
+    ++generated;
     bool finished = false;
-  };
-  std::vector<Row> rows;
-  std::vector<std::vector<int64_t>> prompts;
-  rows.reserve(jobs.size());
-  prompts.reserve(jobs.size());
-  for (const auto& job : jobs) {
+    std::exception_ptr error;
     try {
-      auto ids = std::move(job->prompt_ids);
-      Row row;
-      row.job = job;
-      row.result.prompt_tokens = ids.size();
-      row.result.finish_reason = "length";
-      prompts.push_back(std::move(ids));
-      rows.push_back(std::move(row));
+      if (!job->request.ignore_eos && (token == 151643 || token == 151645)) {
+        job->result.finish_reason = "stop";
+        finished = true;
+      }
+      else {
+        job->pending += tokenizer.decode({static_cast<size_t>(token)});
+        auto text = take_text(job->pending, false);
+        job->result.text += text;
+        if (!text.empty() && job->on_token && !job->on_token(text)) {
+          job->result.finish_reason = "cancelled";
+          finished = true;
+        }
+      }
+      if (job->result.completion_tokens == job->request.max_tokens) {
+        finished = true;
+      }
+      if (finished) {
+        if (job->result.finish_reason != "cancelled") {
+          auto text = take_text(job->pending, true);
+          job->result.text += text;
+          if (!text.empty() && job->on_token && !job->on_token(text)) {
+            job->result.finish_reason = "cancelled";
+          }
+        }
+      }
+      else {
+        job->token = token;
+        job->position = job->result.prompt_tokens + job->result.completion_tokens - 1;
+      }
     }
     catch (...) {
-      complete_callback(job, Result{}, std::current_exception());
+      finished = true;
+      error = std::current_exception();
     }
-  }
-  jobs.clear();
-  if (rows.empty()) {
-    return;
-  }
+    if (finished) {
+      complete(job, error);
+    }
+    return !finished;
+  };
+
   try {
-    runner.reset();
-    auto logits = runner.prefill(prompts);
-    bool first_step = true;
-    while (true) {
-      // One device-to-host synchronization for the whole batch.
-      auto sampled = torch::argmax(logits, -1).to(torch::kCPU).contiguous().view({-1});
-      const auto* sampled_ids = sampled.data_ptr<int64_t>();
-      std::vector<int64_t> tokens(rows.size(), 0);
-      std::vector<int64_t> positions(rows.size(), 0);
-      size_t active = 0;
-      uint64_t generated = 0;
-      uint64_t prompt_tokens = 0;
-      int64_t kv_tokens = 0;
-      for (size_t b = 0; b < rows.size(); ++b) {
-        auto& row = rows[b];
-        if (row.finished) {
-          continue;
+    if (!prefill_jobs.empty()) {
+      // Assign free KV slots to this prefill batch, preserving every decode slot.
+      std::vector<bool> occupied(max_batch_size, false);
+      for (const auto& job : _decode) {
+        occupied[job->slot_id] = true;
+      }
+      size_t slot = 0;
+      for (const auto& job : prefill_jobs) {
+        while (slot < occupied.size() && occupied[slot]) {
+          ++slot;
         }
-        const int64_t token = sampled_ids[b];
-        ++row.result.completion_tokens;
-        ++generated;
-        if (first_step) {
-          prompt_tokens += row.result.prompt_tokens;
+        TORCH_CHECK(slot < occupied.size(), "No free KV slot for admitted request");
+        job->slot_id = slot;
+        occupied[slot++] = true;
+        job->result.prompt_tokens = job->prompt_ids.size();
+        job->result.finish_reason = "length";
+      }
+
+      // Prefill new jobs. Runner accepts contiguous KV ranges, so split at gaps.
+      for (size_t first = 0; first < prefill_jobs.size();) {
+        size_t end = first + 1;
+        while (end < prefill_jobs.size() &&
+               prefill_jobs[end]->slot_id == prefill_jobs[end - 1]->slot_id + 1) {
+          ++end;
         }
-        std::exception_ptr error;
         try {
-          if (!row.job->request.ignore_eos && (token == 151643 || token == 151645)) {
-            row.result.finish_reason = "stop";
-            row.finished = true;
+          std::vector<std::vector<int64_t>> inputs;
+          inputs.reserve(end - first);
+          for (size_t i = first; i < end; ++i) {
+            inputs.push_back(std::move(prefill_jobs[i]->prompt_ids));
           }
-          else {
-            row.pending += tokenizer.decode({static_cast<size_t>(token)});
-            auto text = take_text(row.pending, false);
-            row.result.text += text;
-            if (!text.empty() && row.job->on_token && !row.job->on_token(text)) {
-              row.result.finish_reason = "cancelled";
-              row.finished = true;
+          auto logits = runner.prefill_slots(inputs, prefill_jobs[first]->slot_id);
+          auto sampled = torch::argmax(logits, -1).to(torch::kCPU).contiguous().view({-1});
+          const auto* ids = sampled.data_ptr<int64_t>();
+          for (size_t i = first; i < end; ++i) {
+            const auto& job = prefill_jobs[i];
+            prompt_tokens += job->result.prompt_tokens;
+            if (process_token(job, ids[i - first])) {
+              _decode.push_back(job);
             }
-          }
-          if (row.result.completion_tokens == row.job->request.max_tokens) {
-            row.finished = true;
-          }
-          if (row.finished) {
-            if (row.result.finish_reason != "cancelled") {
-              auto text = take_text(row.pending, true);
-              row.result.text += text;
-              if (!text.empty() && row.job->on_token && !row.job->on_token(text)) {
-                row.result.finish_reason = "cancelled";
-              }
-            }
-          }
-          else {
-            tokens[b] = token;
-            // Each row overwrites its padding starting at its true prompt length.
-            positions[b] = row.result.prompt_tokens + row.result.completion_tokens - 1;
-            kv_tokens += positions[b];
-            ++active;
+            // Ownership transfers to decode, or the request has already finished.
+            prefill_jobs[i].reset();
           }
         }
         catch (...) {
-          row.finished = true;
-          error = std::current_exception();
+          auto error = std::current_exception();
+          for (size_t i = first; i < end; ++i) {
+            if (prefill_jobs[i]) {
+              complete(prefill_jobs[i], error);
+              prefill_jobs[i].reset();
+            }
+          }
         }
-        if (row.finished) {
-          complete_callback(row.job, row.result, error);
-          row.job.reset();
+        first = end;
+      }
+      prefill_jobs.clear();
+    }
+
+    // Decode each active job once. Queue order is independent of KV slot order.
+    if (!_decode.empty()) {
+      size_t batch_size = 0;
+      for (const auto& job : _decode) {
+        batch_size = std::max(batch_size, static_cast<size_t>(job->slot_id + 1));
+      }
+      std::vector<int64_t> tokens(batch_size, 0);
+      std::vector<int64_t> positions(batch_size, 0);
+      for (const auto& job : _decode) {
+        tokens[job->slot_id] = job->token;
+        positions[job->slot_id] = job->position;
+      }
+      auto logits = runner.decode_slots(tokens, positions);
+      auto sampled = torch::argmax(logits, -1).to(torch::kCPU).contiguous().view({-1});
+      const auto* ids = sampled.data_ptr<int64_t>();
+      for (auto it = _decode.begin(); it != _decode.end();) {
+        if (process_token(*it, ids[(*it)->slot_id])) {
+          ++it;
+        }
+        else {
+          it = _decode.erase(it);
         }
       }
-      {
-        std::lock_guard<std::mutex> lock(_mutex);
-        _stats.prompt_tokens += prompt_tokens;
-        _stats.generation_tokens += generated;
-        _stats.kv_tokens = kv_tokens;
-        _stats.had_request = true;
-      }
-      if (active == 0) {
-        break;
-      }
-      first_step = false;
-      // Finished rows stay in this fixed batch as dummy rows; no slot refill.
-      logits = runner.decode(tokens, positions);
     }
   }
   catch (...) {
     auto error = std::current_exception();
-    for (auto& row : rows) {
-      if (!row.finished) {
-        row.finished = true;
-        complete_callback(row.job, row.result, error);
-        row.job.reset();
+    for (const auto& job : prefill_jobs) {
+      if (job) {
+        complete(job, error);
       }
     }
+    for (const auto& job : _decode) {
+      complete(job, error);
+    }
+    _decode.clear();
+  }
+
+  int64_t kv_tokens = 0;
+  for (const auto& job : _decode) {
+    kv_tokens += job->position;
+  }
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _stats.prompt_tokens += prompt_tokens;
+    _stats.generation_tokens += generated;
+    _stats.kv_tokens = kv_tokens;
+    _stats.had_request = true;
   }
 }
 

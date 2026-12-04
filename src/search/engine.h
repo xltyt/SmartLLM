@@ -2,6 +2,7 @@
 #define SMARTLLM_ENGINE_H
 
 #include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <functional>
 #include <exception>
@@ -63,13 +64,20 @@ private:
     std::vector<int64_t> prompt_ids;
     TokenCallback on_token;
     CompletionCallback on_done;
+    // Inference-thread state; queue membership determines the execution phase.
+    Result result;
+    std::string pending;
+    int slot_id = -1;
+    int64_t token = 0;
+    int64_t position = 0;
   };
   void submit(const std::shared_ptr<Job>& job);
   void log_stats(int64_t kv_capacity);
   void generate(
     Runner& runner,
     QwenToken& tokenizer,
-    std::vector<std::shared_ptr<Job>> jobs
+    int max_batch_size,
+    std::vector<std::shared_ptr<Job>> prefill_jobs
     );
   void run(
     std::string model_path,
@@ -96,7 +104,10 @@ private:
   std::mutex _mutex;
   std::condition_variable _condition;
   std::condition_variable _stats_condition;
-  std::queue<std::shared_ptr<Job>> _jobs;
+  // Submitted jobs, guarded by _mutex. Profiling commands are FIFO barriers.
+  std::queue<std::shared_ptr<Job>> _prefill;
+  // Inference thread only: requests whose prefill has completed.
+  std::deque<std::shared_ptr<Job>> _decode;
   bool _stopping = false;
   std::thread _thread;
   std::thread _stats_thread;

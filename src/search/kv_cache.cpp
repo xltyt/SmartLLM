@@ -50,24 +50,24 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update(
   }
 
   // Zero-Allocation Copy
-  _k_cache[layer_idx].narrow(0, 0, _batch_size).slice(
+  _k_cache[layer_idx].narrow(0, _first_slot, _batch_size).slice(
     2,                  // Dim
     start_pos,          // Start
     start_pos + seq_len // End
     ).copy_(k_states);
-  _v_cache[layer_idx].narrow(0, 0, _batch_size).slice(
+  _v_cache[layer_idx].narrow(0, _first_slot, _batch_size).slice(
     2,                  // Dim
     start_pos,          // Start
     start_pos + seq_len // End
     ).copy_(v_states);
 
   // All Valid Tensor Util Current Position
-  auto valid_k = _k_cache[layer_idx].narrow(0, 0, _batch_size).slice(
+  auto valid_k = _k_cache[layer_idx].narrow(0, _first_slot, _batch_size).slice(
     2,
     0,
     start_pos + seq_len
     );
-  auto valid_v = _v_cache[layer_idx].narrow(0, 0, _batch_size).slice(
+  auto valid_v = _v_cache[layer_idx].narrow(0, _first_slot, _batch_size).slice(
     2,
     0,
     start_pos + seq_len
@@ -87,8 +87,8 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update_static(
   TORCH_CHECK(layer_idx >= 0 && layer_idx < _num_layers, "Invalid KV layer index");
   TORCH_CHECK(context.context_len > 0 && context.context_len <= _max_seq_len,
               "Invalid static KV context length");
-  auto cache = _k_cache[layer_idx].narrow(0, 0, _batch_size);
-  auto value_cache = _v_cache[layer_idx].narrow(0, 0, _batch_size);
+  auto cache = _k_cache[layer_idx].narrow(0, _first_slot, _batch_size);
+  auto value_cache = _v_cache[layer_idx].narrow(0, _first_slot, _batch_size);
   const auto& positions = context.positions;
   TORCH_CHECK(positions.defined() && positions.dim() == 1 &&
               (positions.numel() == 1 || positions.numel() == cache.size(0)) &&
@@ -129,9 +129,26 @@ std::pair<torch::Tensor, torch::Tensor> KVCache::update_static(
 }
 
 void KVCache::set_batch_size(int64_t batch_size) {
-  TORCH_CHECK(batch_size > 0 && batch_size <= _k_cache.front().size(0),
-              "Active batch size exceeds KV allocation");
+  set_batch_range(0, batch_size);
+}
+
+void KVCache::set_batch_range(int64_t first_slot, int64_t batch_size) {
+  TORCH_CHECK(first_slot >= 0 && first_slot < _k_cache.front().size(0) &&
+              batch_size > 0 && batch_size <= _k_cache.front().size(0) - first_slot,
+              "Active slots exceed KV allocation");
+  _first_slot = first_slot;
   _batch_size = batch_size;
+}
+
+void KVCache::reset_slots(int64_t first_slot, int64_t batch_size) {
+  TORCH_CHECK(first_slot >= 0 && first_slot < _k_cache.front().size(0) &&
+              batch_size > 0 && batch_size <= _k_cache.front().size(0) - first_slot,
+              "Reset slots exceed KV allocation");
+  torch::NoGradGuard no_grad;
+  for (int i = 0; i < _num_layers; ++i) {
+    _k_cache[i].narrow(0, first_slot, batch_size).zero_();
+    _v_cache[i].narrow(0, first_slot, batch_size).zero_();
+  }
 }
 
 void KVCache::reset() {
