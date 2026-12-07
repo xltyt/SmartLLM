@@ -60,6 +60,7 @@ else
     TORCH_LIB += -L$(CANN_HOME)/lib64 -lascendcl -lmsprofiler
     TORCH_INCLUDE = -I$(THIRD_DIR)/torch/cpu/include
     TORCH_INCLUDE += -I$(THIRD_DIR)/torch/cpu/include/torch/csrc/api/include/
+    TORCH_INCLUDE += -I$(THIRD_DIR)/torch/cpu/include/torch/csrc/distributed
     # Use ACL headers from the same CANN installation as the linked libraries.
     TORCH_INCLUDE += -I$(CANN_HOME)/include
   else
@@ -294,6 +295,9 @@ $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_
 # Rebuild graph users when its class layout changes.
 $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o: graph.h
 $(OBJS_DIR)/runner.o $(OBJS_DIR)/test_runner.o: runner.h
+
+# Weight-loader signatures are shared by model, runner and utility tests.
+$(OBJS_DIR)/utils/model_utils.o $(OBJS_DIR)/utils/test_model_utils.o $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o: utils/model_utils.h
 
 $(OBJS_DIR)/engine.o: engine.h runner.h graph.h token/qwen_token.h
 $(OBJS_DIR)/main.o: engine.h flags.h

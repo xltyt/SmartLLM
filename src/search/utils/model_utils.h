@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.10.15 11:54:08
+ * Last modified: 2026.12.07 06:41:46
  *
 \****************************************************/
 
@@ -10,11 +10,34 @@
 
 #define C10_USE_GLOG
 #include <torch/torch.h>
+#include <functional>
+#include <vector>
 #include <glog/logging.h>
 
 void load_module_from_safetensors(torch::nn::Module& module, const std::string& file_path, bool strict = true);
 
 void load_module_from_safetensors_dir(torch::nn::Module& module, const std::string& dir_path, bool strict = true);
+
+// Return false to skip a weight; return true to load it, optionally replacing its view.
+using WeightFilter = std::function<bool(const std::string& name, torch::Tensor& weight)>;
+
+// Each target supplies its module and an optional per-weight callback.
+struct WeightTarget {
+  torch::nn::Module& module;
+  WeightFilter weight_filter = {};
+};
+
+void load_module_from_safetensors(
+  const std::vector<WeightTarget>& targets,
+  const std::string& file_path,
+  bool strict = true
+  );
+
+void load_module_from_safetensors_dir(
+  const std::vector<WeightTarget>& targets,
+  const std::string& dir_path,
+  bool strict = true
+  );
 
 struct TensorPrintOptions {
   int precision = 4;

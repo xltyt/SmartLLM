@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.10.15 13:22:37
+ * Last modified: 2026.12.07 06:46:00
  *
 \****************************************************/
 
@@ -11,6 +11,8 @@
 #include <nlohmann/json.hpp>
 #include <file_utils.h>
 #include <string_utils.h>
+#include <c10/core/DeviceGuard.h>
+#include <set>
 
 static torch::ScalarType convert_dtype(safetensors::dtype dtype) {
   switch (dtype) {
@@ -29,6 +31,18 @@ static torch::ScalarType convert_dtype(safetensors::dtype dtype) {
 }
 
 void load_module_from_safetensors(torch::nn::Module& module, const std::string& file_path, bool strict /*= true*/) {
+  load_module_from_safetensors({{module}}, file_path, strict);
+}
+
+void load_module_from_safetensors_dir(torch::nn::Module& module, const std::string& dir_path, bool strict /*= true*/) {
+  load_module_from_safetensors_dir({{module}}, dir_path, strict);
+}
+
+void load_module_from_safetensors(
+  const std::vector<WeightTarget>& targets,
+  const std::string& file_path,
+  bool strict /*= true*/
+  ) {
   LOG(INFO) << "Loading[" << file_path << "]...";
   // Parse
   std::string warn;
@@ -72,38 +86,49 @@ void load_module_from_safetensors(torch::nn::Module& module, const std::string& 
   
   // Load
   torch::NoGradGuard no_grad;
-  auto load_tensor = [&](const std::string& name, torch::Tensor dst) {
-    auto it = weight_map.find(name);
-    if (it == weight_map.end()) {
-      if (strict) {
-        throw std::runtime_error(name + " not found in safetensors");
+  for (const auto& target : targets) {
+    auto load_tensor = [&](const std::string& name, torch::Tensor dst) {
+      auto it = weight_map.find(name);
+      if (it == weight_map.end()) {
+        if (strict) {
+          throw std::runtime_error(name + " not found in safetensors");
+        }
+        else {
+          return;
+        }
       }
-      else {
+      auto weight = it->second;
+      if (target.weight_filter && !target.weight_filter(name, weight)) {
         return;
       }
-    }
-    if (it->second.sizes() != dst.sizes()) {
-      throw std::runtime_error("shape mismatch: " + name);
-    }
-    dst.copy_(it->second.to(dst.dtype()));
-  };
+      if (!weight.defined() || weight.sizes() != dst.sizes()) {
+        throw std::runtime_error("shape mismatch: " + name);
+      }
+      c10::DeviceGuard guard(dst.device());
+      dst.copy_(weight.to(dst.dtype()), /*non_blocking=*/false);
+    };
 
-  for (auto& p : module.named_parameters()) {
-    //LOG(INFO) << "Load Key[" << p.key() << "]";
-    load_tensor(p.key(), p.value());
-  }
-  for (auto& b : module.named_buffers()) {
-    if (weight_map.count(b.key())) {
-      load_tensor(b.key(), b.value());
+    for (auto& p : target.module.named_parameters()) {
+      //LOG(INFO) << "Load Key[" << p.key() << "]";
+      load_tensor(p.key(), p.value());
+    }
+    for (auto& b : target.module.named_buffers()) {
+      if (weight_map.count(b.key())) {
+        load_tensor(b.key(), b.value());
+      }
     }
   }
 }
 
-void load_module_from_safetensors_dir(torch::nn::Module& module, const std::string& dir_path, bool strict /*= true*/) {
+void load_module_from_safetensors_dir(
+  const std::vector<WeightTarget>& targets,
+  const std::string& dir_path,
+  bool strict /*= true*/
+  ) {
   LOG(INFO) << "Loading[" << dir_path << "]...";
   const std::string& index_path = dir_path + "/model.safetensors.index.json";
   if (!mycommon::file_exist(index_path)) {
-    load_module_from_safetensors(module, dir_path + "/model.safetensors");
+    load_module_from_safetensors(targets, dir_path + "/model.safetensors", strict);
     return;
   }
   auto config = nlohmann::json::parse(std::ifstream(index_path));
@@ -112,7 +137,7 @@ void load_module_from_safetensors_dir(torch::nn::Module& module, const std::stri
     files.insert(file.get<std::string>());
   }
   for (auto& f : files) {
-    load_module_from_safetensors(module, dir_path + "/" + f, false);
+    load_module_from_safetensors(targets, dir_path + "/" + f, false);
   }
 }
 
