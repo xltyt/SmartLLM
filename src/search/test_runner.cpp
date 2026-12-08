@@ -33,6 +33,7 @@
 #include <limits>
 
 DEFINE_bool(decode_graph, false, "Use NPU graph for single-token decode; prefill remains eager");
+DEFINE_string(dtype, "fp32", "Computation dtype for Runner/MLP TP tests: fp32 or bf16");
 
 namespace {
 
@@ -52,11 +53,11 @@ torch::Device prepare_test_npu() {
 }
 #endif
 
-constexpr int kRefMantissaBits = 7;
 constexpr float kAllowGapUlp = 4.0f;
 constexpr float kMaxAbsLimit = 2.0f;
 
-float binary_ulp(float x, int mantissa_bits = kRefMantissaBits) {
+float binary_ulp(float x) {
+  const int mantissa_bits = FLAGS_dtype == "fp32" ? 23 : 7;
   if (!std::isfinite(x)) {
     return std::numeric_limits<float>::infinity();
   }
@@ -105,14 +106,10 @@ class RunnerTest : public ::testing::Test {
     device = torch::Device(torch::kCPU);
 #endif
 
-#if USE_NPU
-    const auto dtype = torch::kBFloat16;
-#else
-    const auto dtype = torch::kHalf;
-#endif
+    const auto dtype = FLAGS_dtype == "fp32" ? torch::kFloat32 : torch::kBFloat16;
     runner = std::make_unique<Runner>("/data/" + model_name, device, dtype,
                                           kMaxSeqLen, FLAGS_decode_graph);
-    LOG(INFO) << "Model Loaded";
+    LOG(INFO) << "Model Loaded dtype=" << FLAGS_dtype;
   }
 
   static void TearDownTestSuite() { runner.reset(); }
@@ -149,6 +146,8 @@ TEST_F(RunnerTest, Correctness) {
   mycommon::file_read("./test_runner_logits.pt", content);
   auto logits_data = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end())).toGenericDict();
   auto ref_logits = logits_data.at("logits").toTensor();
+  ASSERT_EQ(ref_logits.scalar_type(), FLAGS_dtype == "fp32" ? torch::kFloat32 : torch::kBFloat16)
+    << "Regenerate references with model/qwen3/test_runner.py --dtype=" << FLAGS_dtype;
   ASSERT_TRUE(torch::equal(logits_data.at("output").toTensor(), ref_output)) << "Reference logits are stale";
   ASSERT_EQ(ref_logits.dim(), 2);
   ASSERT_EQ(ref_logits.size(0), ref_output_ids.size() - ref_input_ids.size());
@@ -184,6 +183,12 @@ TEST_F(RunnerTest, Correctness) {
     auto diff = (scores - ref_scores).abs();
     const float step_max_abs = diff.max().item<float>();
     const float step_mean_abs = diff.mean().item<float>();
+#if !USE_GPU
+    const double rtol = FLAGS_dtype == "fp32" ? 1e-4 : 1e-5;
+    const double atol = FLAGS_dtype == "fp32" ? 1e-4 : 1e-5;
+    EXPECT_TRUE(torch::allclose(scores, ref_scores, rtol, atol))
+      << "logits step=" << step << " max_abs=" << step_max_abs;
+#endif
     mean_abs_sum += step_mean_abs;
     if (step_max_abs > max_abs_err) {
       max_abs_err = step_max_abs;
@@ -575,6 +580,10 @@ TEST_F(RunnerBatchTest, SlotPrefillPreservesActiveRowsAndReusesGraphs) {
 int main(int argc, char *argv[]) {
   testing::InitGoogleTest(&argc, argv);
   gflags::ParseCommandLineFlags(&argc, &argv, true);
+  if (FLAGS_dtype != "fp32" && FLAGS_dtype != "bf16") {
+    std::fprintf(stderr, "--dtype must be fp32 or bf16, got: %s\n", FLAGS_dtype.c_str());
+    return 2;
+  }
   if (argc > 1) {
     std::fprintf(stderr, "Unexpected positional argument: %s\n", argv[1]);
     return 2;

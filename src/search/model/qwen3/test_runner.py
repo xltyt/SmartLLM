@@ -6,10 +6,17 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 import sys
 import time
 import os
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32")
+args = parser.parse_args()
+dtype = torch.float32 if args.dtype == "fp32" else torch.bfloat16
+print(f"Reference dtype: {args.dtype}", flush=True)
 
 name = "/data/" + os.getenv("MODEL_NAME", "")
 tok = AutoTokenizer.from_pretrained(name)
-model = AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.bfloat16, attn_implementation="eager")
+model = AutoModelForCausalLM.from_pretrained(name, torch_dtype=dtype, attn_implementation="eager")
 model.eval()
 
 #ids = tok("中国的首都是哪里，和美国的首都对比一下", return_tensors="pt").input_ids

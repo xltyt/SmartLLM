@@ -11,8 +11,10 @@
 #define C10_USE_GLOG
 #include <torch/torch.h>
 #include <initializer_list>
+#include <torch/csrc/distributed/c10d/Backend.hpp>
 #include "layers/layer_norm.h"
 #include "kv_cache.h"
+#include "utils/model_utils.h"
 
 // Ref:
 //  transformers/models/qwen3/modeling_qwen3.py
@@ -61,7 +63,8 @@ public:
   Qwen3MLP(
     int hidden_size,
     int intermediate_size,
-    torch::TensorOptions tensor_options = torch::TensorOptions()
+    torch::TensorOptions tensor_options = torch::TensorOptions(),
+    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr
     );
   virtual ~Qwen3MLP();
   
@@ -74,6 +77,8 @@ private:
   torch::nn::Linear up_proj{nullptr};
   torch::nn::Linear down_proj{nullptr};
   torch::Tensor _gate_up_weight;
+  // Null means TP=1. Attention and KV remain replicated.
+  c10::intrusive_ptr<c10d::Backend> _mlp_tp;
 };
 
 class Qwen3DecoderLayer : public torch::nn::Module {
@@ -86,7 +91,8 @@ public:
     int intermediate_size,
     float rms_norm_eps,
     KVCache *kv_cache = NULL,
-    torch::TensorOptions tensor_options = torch::TensorOptions()
+    torch::TensorOptions tensor_options = torch::TensorOptions(),
+    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr
     );
   virtual ~Qwen3DecoderLayer();
 
@@ -176,7 +182,8 @@ public:
     int intermediate_size,
     float rms_norm_eps,
     KVCache *kv_cache = NULL,
-    torch::TensorOptions tensor_options = torch::TensorOptions()
+    torch::TensorOptions tensor_options = torch::TensorOptions(),
+    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr
     );
   virtual ~Qwen3Model();
   
@@ -234,11 +241,14 @@ public:
     int intermediate_size,
     float rms_norm_eps,
     KVCache *kv_cache = NULL,
-    torch::TensorOptions tensor_options = torch::TensorOptions()
+    torch::TensorOptions tensor_options = torch::TensorOptions(),
+    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr
     );
   virtual ~Qwen3ForCausalLM();
 
 public:
+  // Current TP mode shards MLP weights only; all other weights are replicated.
+  static WeightFilter weight_filter(int tp_rank, int tp_size);
   void prepare_fused_weights();
   // Return logits using device-position KV writes and a fixed-length masked view.
   torch::Tensor forward_static_decode(

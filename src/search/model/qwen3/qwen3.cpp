@@ -257,6 +257,11 @@ inline std::pair<torch::Tensor, torch::Tensor> npu_flash_attention_forward(
     const std::optional<torch::Tensor>& attention_mask,
     double scaling = 0.0)
 {
+    // FIA rejects FP32 inputs; keep the diagnostic path in FP32 on the NPU.
+    if (query.scalar_type() == torch::kFloat32) {
+        return eager_attention_forward(query, key, value, num_key_value_groups,
+                                       attention_mask, scaling);
+    }
     (void)num_key_value_groups;
     if (scaling <= 0.0) {
         scaling = 1.0 / std::sqrt(static_cast<double>(query.size(-1)));
@@ -461,8 +466,14 @@ public:
 Qwen3MLP::Qwen3MLP(
   int hidden_size,
   int intermediate_size,
-  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/
+  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/,
+  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/
   ) {
+  _mlp_tp = std::move(mlp_tp);
+  const int tp_size = _mlp_tp ? _mlp_tp->getSize() : 1;
+  TORCH_CHECK(tp_size > 0 && intermediate_size > 0 && intermediate_size % tp_size == 0,
+              "MLP intermediate size must be divisible by TP size");
+  intermediate_size /= tp_size;
   this->gate_proj = register_module("gate_proj", make_linear(
     hidden_size, intermediate_size, tensor_options, false
     ));
@@ -488,16 +499,26 @@ void Qwen3MLP::prepare_fused_weights() {
   
 torch::Tensor Qwen3MLP::forward(const torch::Tensor& x) {
 #if USE_NPU
-  {
-    // auto fused = torch::cat({this->gate_proj(x), this->up_proj(x)}, /*dim=*/-1);
-    // return this->down_proj(at_npu::native::custom_ops::npu_swiglu(fused, /*dim=*/-1));
-    auto fused = torch::linear(x, _gate_up_weight);
-    return this->down_proj(at_npu::native::custom_ops::npu_swiglu(fused, /*dim=*/-1));
-  }
+  //{
+  //  // auto fused = torch::cat({this->gate_proj(x), this->up_proj(x)}, /*dim=*/-1);
+  //  // return this->down_proj(at_npu::native::custom_ops::npu_swiglu(fused, /*dim=*/-1));
+  //  auto fused = torch::linear(x, _gate_up_weight);
+  //  return this->down_proj(at_npu::native::custom_ops::npu_swiglu(fused, /*dim=*/-1));
+  //}
+  auto fused = torch::linear(x, _gate_up_weight);
+  auto output = this->down_proj(at_npu::native::custom_ops::npu_swiglu(fused, /*dim=*/-1));
 #else
   SiLUActivation silu;
-  return this->down_proj(silu.forward(this->gate_proj(x)) * this->up_proj(x));
+  auto output = this->down_proj(silu.forward(this->gate_proj(x)) * this->up_proj(x));
 #endif
+  if (_mlp_tp && _mlp_tp->getSize() > 1) {
+    std::vector<torch::Tensor> tensors{output};
+    c10d::AllreduceOptions options;
+    options.reduceOp = c10d::ReduceOp::SUM;
+    // HCCL wait orders the current stream after reduction, before residual/norm.
+    TORCH_CHECK(_mlp_tp->allreduce(tensors, options)->wait(), "MLP allreduce failed");
+  }
+  return output;
 }
 
 // ============ Decoder Layer ============
@@ -509,7 +530,8 @@ Qwen3DecoderLayer::Qwen3DecoderLayer(
   int intermediate_size,
   float rms_norm_eps,
   KVCache *kv_cache /*= NULL*/,
-  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/
+  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/,
+  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/
   ) {
   this->input_layernorm = register_module("input_layernorm", std::make_shared<RMSNorm>(hidden_size, rms_norm_eps));
   this->self_attn = register_module("self_attn", std::make_shared<Qwen3Attention>(
@@ -522,7 +544,7 @@ Qwen3DecoderLayer::Qwen3DecoderLayer(
     tensor_options
     ));
   this->post_attention_layernorm = register_module("post_attention_layernorm", std::make_shared<RMSNorm>(hidden_size, rms_norm_eps));
-  this->mlp = register_module("mlp", std::make_shared<Qwen3MLP>(hidden_size, intermediate_size, tensor_options));
+  this->mlp = register_module("mlp", std::make_shared<Qwen3MLP>(hidden_size, intermediate_size, tensor_options, mlp_tp));
 }
 
 Qwen3DecoderLayer::~Qwen3DecoderLayer() {
@@ -719,7 +741,8 @@ Qwen3Model::Qwen3Model(
   int intermediate_size,
   float rms_norm_eps,
   KVCache *kv_cache /*= NULL*/,
-  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/
+  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/,
+  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/
   ) {
   _kv_cache = kv_cache;
   this->embed_tokens = register_module("embed_tokens", make_embedding(
@@ -736,7 +759,8 @@ Qwen3Model::Qwen3Model(
       intermediate_size,
       rms_norm_eps,
       kv_cache,
-      tensor_options
+      tensor_options,
+      mlp_tp
       ));
   }
 
@@ -930,7 +954,8 @@ Qwen3ForCausalLM::Qwen3ForCausalLM(
   int intermediate_size,
   float rms_norm_eps,
   KVCache *kv_cache /*= NULL*/,
-  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/
+  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/,
+  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/
   ) {
   this->model = register_module("model", std::make_shared<Qwen3Model>(
     vocab_size,
@@ -942,7 +967,8 @@ Qwen3ForCausalLM::Qwen3ForCausalLM(
     intermediate_size,
     rms_norm_eps,
     kv_cache,
-    tensor_options
+    tensor_options,
+    mlp_tp
     ));
 
   this->lm_head = register_module("lm_head", make_linear(
@@ -953,6 +979,30 @@ Qwen3ForCausalLM::Qwen3ForCausalLM(
 Qwen3ForCausalLM::~Qwen3ForCausalLM() {
 }
   
+WeightFilter Qwen3ForCausalLM::weight_filter(int tp_rank, int tp_size) {
+  TORCH_CHECK(tp_size > 0 && tp_rank >= 0 && tp_rank < tp_size, "Invalid Qwen3 TP rank/size");
+  if (tp_size == 1) {
+    return {};
+  }
+  return [tp_rank, tp_size](const std::string& name, torch::Tensor& weight) {
+    // Checkpoint Linear weights are [out_features, in_features].
+    for (const auto& projection : {std::string("gate_proj"), std::string("up_proj"), std::string("down_proj")}) {
+      const auto suffix = ".mlp." + projection + ".weight";
+      if (name == projection + ".weight" ||
+          name == "mlp." + projection + ".weight" ||
+          (name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+          ) {
+        const int dim = projection == "down_proj" ? 1 : 0;
+        TORCH_CHECK(weight.dim() == 2 && weight.size(dim) % tp_size == 0, "MLP weight cannot be evenly sharded: ", name);
+        const auto size = weight.size(dim) / tp_size;
+        weight = weight.narrow(dim, tp_rank * size, size).contiguous();
+        break;
+      }
+    }
+    return true;
+  };
+}
+
 void Qwen3ForCausalLM::prepare_fused_weights() {
   return this->model->prepare_fused_weights();
 }

@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.11.11 10:19:24
+ * Last modified: 2026.12.08 07:50:37
  *
 \****************************************************/
 
@@ -19,6 +19,10 @@
 #endif
 #if USE_NPU
 #include <torch_npu/torch_npu.h>
+#include <torch_npu/csrc/distributed/ProcessGroupHCCL.hpp>
+#include <torch/csrc/distributed/c10d/HashStore.hpp>
+#include <torch_npu/csrc/core/npu/NPUGuard.h>
+#include <unistd.h>
 #endif
 #include <file_utils.h>
 #include <string_utils.h>
@@ -29,8 +33,14 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <array>
+#include <sstream>
+#include <thread>
 
 DEFINE_bool(decode_graph, false, "Use NPU graph for single-token decode; prefill remains eager");
+DEFINE_string(dtype, "fp32", "Computation dtype for Runner/MLP TP tests: fp32 or bf16");
+DEFINE_string(tp_devices, "", "Two logical NPU IDs for the single-process MLP TP test, e.g. 0,1");
+DEFINE_string(tp_model_path, "/data/Qwen3-4B", "Checkpoint for the two-NPU MLP test");
 
 namespace {
 
@@ -655,9 +665,184 @@ TEST_F(Qwen3Batch, RejectsInvalidBatchShapes) {
 
 #endif
 
+
+#if USE_NPU
+// --tp_devices=0,1 --gtest_filter=Qwen3TensorParallel.MlpOnly --tp_model_path=/data/models/Qwen3-0.6B/
+TEST(Qwen3TensorParallel, MlpOnly) {
+  if (FLAGS_tp_devices.empty()) {
+    GTEST_SKIP() << "Requires --tp_devices with two logical NPU IDs";
+  }
+  if (FLAGS_tp_model_path.empty()) {
+    GTEST_SKIP() << "Requires --tp_model_path with model path";
+  }
+  const auto dtype = FLAGS_dtype == "fp32" ? torch::kFloat32 : torch::kBFloat16;
+  const double rtol = FLAGS_dtype == "fp32" ? 1e-4 : 0.03;
+  const double mlp_atol = FLAGS_dtype == "fp32" ? 1e-4 : 0.03;
+  const double logits_atol = FLAGS_dtype == "fp32" ? 1e-4 : 0.15;
+  std::array<int, 2> devices{};
+  std::istringstream input(FLAGS_tp_devices);
+  char separator = 0;
+  ASSERT_TRUE(input >> devices[0] >> separator >> devices[1]);
+  ASSERT_EQ(separator, ',');
+  ASSERT_TRUE((input >> std::ws).eof());
+  ASSERT_GE(devices[0], 0);
+  ASSERT_GE(devices[1], 0);
+  ASSERT_NE(devices[0], devices[1]);
+  ASSERT_FALSE(FLAGS_decode_graph) << "Validate eager MLP TP before graph support";
+  // Initialize the process runtime once; worker threads only select their device.
+  if (!npu_initialized) {
+    torch_npu::init_npu(devices[0]);
+    npu_initialized = true;
+  }
+  auto store = c10::make_intrusive<c10d::HashStore>();
+  store->setTimeout(std::chrono::seconds(120));
+  std::array<c10::intrusive_ptr<c10d_npu::ProcessGroupHCCL>, 2> groups;
+  for (int rank = 0; rank < 2; ++rank) {
+    c10_npu::NPUGuard guard(devices[rank]);
+    auto options = c10d_npu::ProcessGroupHCCL::Options::create();
+    options->timeout = std::chrono::seconds(120);
+    options->opTimeout = std::chrono::seconds(120);
+    // Each thread owns one rank; neither group is a process-wide default group.
+    options->global_ranks_in_group = {0, 1};
+    options->group_id = "mlp_tp_threads";
+    groups[rank] = c10::make_intrusive<c10d_npu::ProcessGroupHCCL>(store, rank, 2, options);
+  }
+  const auto config = nlohmann::json::parse(std::ifstream(FLAGS_tp_model_path + "/config.json"));
+  const int layers = config["num_hidden_layers"];
+  const int hidden = config["hidden_size"];
+  const int kv_heads = config["num_key_value_heads"];
+  const int head_dim = config["head_dim"];
+  const int intermediate = config["intermediate_size"];
+  std::array<std::unique_ptr<KVCache>, 2> single_caches, parallel_caches;
+  std::array<std::unique_ptr<Qwen3ForCausalLM>, 2> singles, parallels;
+  std::vector<WeightTarget> load_targets;
+  for (int rank = 0; rank < 2; ++rank) {
+    const auto device = torch::Device("npu:" + std::to_string(devices[rank]));
+    c10_npu::NPUGuard guard(device);
+    const auto options = torch::TensorOptions().dtype(dtype).device(device);
+    // Attention/KV remain full-sized; only MLP parameters use local rank shapes.
+    single_caches[rank] = std::make_unique<KVCache>(layers, 2, kv_heads, head_dim, 16, dtype, device);
+    parallel_caches[rank] = std::make_unique<KVCache>(layers, 2, kv_heads, head_dim, 16, dtype, device);
+    auto make_model = [&](KVCache& cache, c10::intrusive_ptr<c10d::Backend> tp) {
+      auto model = std::make_unique<Qwen3ForCausalLM>(
+        config["vocab_size"],
+        hidden,
+        layers,
+        config["num_attention_heads"],
+        kv_heads,
+        head_dim,
+        intermediate,
+        config["rms_norm_eps"],
+        &cache,
+        options,
+        tp
+        );
+      model->to(device, dtype);
+      return model;
+    };
+    singles[rank] = make_model(*single_caches[rank], nullptr);
+    parallels[rank] = make_model(*parallel_caches[rank], groups[rank]);
+    load_targets.push_back({*singles[rank]});
+    load_targets.push_back({*parallels[rank], Qwen3ForCausalLM::weight_filter(rank, 2)});
+  }
+  // Read each checkpoint shard once for all four models on the two ranks.
+  load_module_from_safetensors_dir(load_targets, FLAGS_tp_model_path);
+  for (int rank = 0; rank < 2; ++rank) {
+    c10_npu::NPUGuard guard(devices[rank]);
+    torch::NoGradGuard no_grad;
+    for (auto* model : {singles[rank].get(), parallels[rank].get()}) {
+      if (config.value("tie_word_embeddings", false)) {
+        model->lm_head->weight.copy_(model->model->embed_tokens->weight);
+      }
+      model->eval();
+      model->prepare_fused_weights();
+    }
+  }
+  auto run_rank = [&](int rank) {
+    c10_npu::NPUGuard guard(devices[rank]);
+    torch::NoGradGuard no_grad;
+    const auto device = torch::Device("npu:" + std::to_string(devices[rank]));
+    const auto options = torch::TensorOptions().dtype(dtype).device(device);
+    const auto& group = groups[rank];
+    const auto& single = singles[rank];
+    const auto& parallel = parallels[rank];
+    LOG(INFO) << "MLP TP rank=" << rank << " pid=" << getpid()
+              << " thread=" << std::this_thread::get_id() << " device=" << device << " dtype=" << FLAGS_dtype;
+    // Test Reduce
+    std::vector<torch::Tensor> probe{torch::full({16}, rank + 1, options)};
+    ASSERT_TRUE(group->allreduce(probe)->wait());
+    ASSERT_TRUE(torch::equal(probe[0].cpu(), torch::full({16}, 3, dtype)));
+    EXPECT_THROW(Qwen3MLP(8, 3, options, group), c10::Error);
+
+    // Check Parameter
+    const auto full_weights = single->named_parameters();
+    const auto sharded_weights = parallel->named_parameters();
+    const std::string prefix = "model.layers.0.";
+    EXPECT_EQ(sharded_weights[prefix + "mlp.gate_proj.weight"].size(0), intermediate / 2);
+    EXPECT_EQ(sharded_weights[prefix + "mlp.up_proj.weight"].size(0), intermediate / 2);
+    EXPECT_EQ(sharded_weights[prefix + "mlp.down_proj.weight"].size(1), intermediate / 2);
+    EXPECT_TRUE(torch::equal(full_weights[prefix + "self_attn.q_proj.weight"],
+                             sharded_weights[prefix + "self_attn.q_proj.weight"]));
+
+    // MLP
+    auto* full_layer = static_cast<Qwen3DecoderLayer*>(single->model->layers[0].get());
+    auto* tp_layer = static_cast<Qwen3DecoderLayer*>(parallel->model->layers[0].get());
+    for (int length : {1, 7}) {
+      auto input = ((torch::arange(2 * length * hidden, torch::kFloat32).remainder(37) - 18) / 32)
+        .view({2, length, hidden}).to(device, dtype);
+      auto expected = full_layer->mlp->forward(input).cpu().to(torch::kFloat32);
+      auto actual = tp_layer->mlp->forward(input).cpu().to(torch::kFloat32);
+      EXPECT_TRUE(check_close("MLP TP length=" + std::to_string(length), actual, expected, rtol, mlp_atol));
+    }
+
+    // Fixed tokens isolate TP errors from autoregressive sampling differences.
+    const std::vector<std::vector<int64_t>> prompts{{1, 4, 9}, {2, 6, 11, 15, 23}};
+    auto expected = single->forward(prompts).cpu().to(torch::kFloat32);
+    auto actual = parallel->forward(prompts).cpu().to(torch::kFloat32);
+    EXPECT_TRUE(check_close("MLP TP prefill", actual, expected, rtol, logits_atol));
+    auto ids_options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+    for (int step = 0; step < 4; ++step) {
+      auto ids = torch::tensor({3 + step * 7, 16 + step * 7}, ids_options).view({2, 1});
+      auto positions = torch::tensor({3 + step, 5 + step}, ids_options);
+      DecodeContext context{positions, 16};
+      expected = single->forward_static_decode(ids, context).cpu().to(torch::kFloat32);
+      actual = parallel->forward_static_decode(ids, context).cpu().to(torch::kFloat32);
+      EXPECT_TRUE(check_close("MLP TP decode=" + std::to_string(step), actual, expected, rtol, logits_atol));
+    }
+    torch::npu::synchronize(devices[rank]);
+  };
+  std::array<std::thread, 2> workers;
+  for (int rank = 0; rank < 2; ++rank) {
+    workers[rank] = std::thread([&, rank] {
+      try {
+        run_rank(rank);
+      }
+      catch (const std::exception& error) {
+        ADD_FAILURE() << "rank=" << rank << ": " << error.what();
+      }
+    });
+  }
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  for (int rank = 0; rank < 2; ++rank) {
+    c10_npu::NPUGuard guard(devices[rank]);
+    parallels[rank].reset();
+    singles[rank].reset();
+    parallel_caches[rank].reset();
+    single_caches[rank].reset();
+    groups[rank].reset();
+  }
+}
+#endif
+
 int main(int argc, char *argv[]) {
   testing::InitGoogleTest(&argc, argv);
   gflags::ParseCommandLineFlags(&argc, &argv, true);
+  if (FLAGS_dtype != "fp32" && FLAGS_dtype != "bf16") {
+    std::fprintf(stderr, "--dtype must be fp32 or bf16, got: %s\n", FLAGS_dtype.c_str());
+    return 2;
+  }
   if (argc > 1) {
     std::fprintf(stderr, "Unexpected positional argument: %s\n", argv[1]);
     return 2;
