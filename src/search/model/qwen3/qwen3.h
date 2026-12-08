@@ -29,11 +29,14 @@ public:
     int head_dim,
     float rms_norm_eps,
     KVCache *kv_cache = NULL,
-    torch::TensorOptions tensor_options = torch::TensorOptions()
+    torch::TensorOptions tensor_options = torch::TensorOptions(),
+    c10::intrusive_ptr<c10d::Backend> attention_tp = nullptr
     );
   virtual ~Qwen3Attention();
 
 public:
+  // Shard complete Q/K/V heads and the corresponding o_proj input columns.
+  static WeightFilter weight_filter(int tp_rank, int tp_size);
   void prepare_fused_weights();
   std::tuple<torch::Tensor, torch::Tensor> forward(
     const torch::Tensor& hidden_states,
@@ -56,6 +59,8 @@ private:
 	int _num_key_value_groups = 0;
   KVCache *_kv_cache = NULL;
   torch::Tensor _qkv_weight;
+  // This first Attention TP path supports no KV cache.
+  c10::intrusive_ptr<c10d::Backend> _attention_tp;
 };
 
 class Qwen3MLP : public torch::nn::Module {
@@ -92,7 +97,8 @@ public:
     float rms_norm_eps,
     KVCache *kv_cache = NULL,
     torch::TensorOptions tensor_options = torch::TensorOptions(),
-    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr
+    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr,
+    c10::intrusive_ptr<c10d::Backend> attention_tp = nullptr
     );
   virtual ~Qwen3DecoderLayer();
 
@@ -183,7 +189,8 @@ public:
     float rms_norm_eps,
     KVCache *kv_cache = NULL,
     torch::TensorOptions tensor_options = torch::TensorOptions(),
-    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr
+    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr,
+    c10::intrusive_ptr<c10d::Backend> attention_tp = nullptr
     );
   virtual ~Qwen3Model();
   
@@ -242,12 +249,13 @@ public:
     float rms_norm_eps,
     KVCache *kv_cache = NULL,
     torch::TensorOptions tensor_options = torch::TensorOptions(),
-    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr
+    c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr,
+    c10::intrusive_ptr<c10d::Backend> attention_tp = nullptr
     );
   virtual ~Qwen3ForCausalLM();
 
 public:
-  // Current TP mode shards MLP weights only; all other weights are replicated.
+  // MLP-only weight filter; Attention TP uses Qwen3Attention::weight_filter.
   static WeightFilter weight_filter(int tp_rank, int tp_size);
   void prepare_fused_weights();
   // Return logits using device-position KV writes and a fixed-length masked view.

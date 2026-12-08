@@ -50,8 +50,21 @@ Qwen3Attention::Qwen3Attention(
   int head_dim,
   float rms_norm_eps,
   KVCache *kv_cache /*= NULL*/,
-  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/
+  torch::TensorOptions tensor_options /*= torch::TensorOptions()*/,
+  c10::intrusive_ptr<c10d::Backend> attention_tp /*= nullptr*/
   ) {
+  _attention_tp = std::move(attention_tp);
+  const int tp_size = _attention_tp ? _attention_tp->getSize() : 1;
+  if (_attention_tp) {
+    TORCH_CHECK(tp_size > 0 && num_heads > 0 && num_kv_heads > 0 &&
+                num_heads % num_kv_heads == 0 &&
+                num_heads % tp_size == 0 && num_kv_heads % tp_size == 0,
+                "Attention Q/KV heads must form complete GQA groups and be divisible by TP size");
+    TORCH_CHECK(tp_size == 1 || kv_cache == nullptr,
+                "Attention TP currently supports no KV cache");
+  }
+  num_heads /= tp_size;
+  num_kv_heads /= tp_size;
   //int head_dim = hidden_size / num_heads;
   //LOG(INFO) << "Qwen3Attention hidden_size[" << hidden_size << "] num_heads[" << num_heads << "] head_dim[" << head_dim << "]";
   this->q_proj = register_module("q_proj", make_linear(
@@ -329,6 +342,29 @@ inline std::pair<torch::Tensor, torch::Tensor> npu_flash_attention_forward(
 }
 #endif
   
+WeightFilter Qwen3Attention::weight_filter(int tp_rank, int tp_size) {
+  TORCH_CHECK(tp_size > 0 && tp_rank >= 0 && tp_rank < tp_size, "Invalid Attention TP rank/size");
+  if (tp_size == 1) {
+    return {};
+  }
+  return [tp_rank, tp_size](const std::string& name, torch::Tensor& weight) {
+    for (const auto& projection : {std::string("q_proj"), std::string("k_proj"), std::string("v_proj"), std::string("o_proj")}) {
+      const auto suffix = ".self_attn." + projection + ".weight";
+      if (name == projection + ".weight" ||
+          name == "self_attn." + projection + ".weight" ||
+          (name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+          ) {
+        const int dim = projection == "o_proj" ? 1 : 0;
+        TORCH_CHECK(weight.dim() == 2 && weight.size(dim) % tp_size == 0, "Attention weight cannot be evenly sharded: ", name);
+        const auto size = weight.size(dim) / tp_size;
+        weight = weight.narrow(dim, tp_rank * size, size).contiguous();
+        break;
+      }
+    }
+    return true;
+  };
+}
+
 void Qwen3Attention::prepare_fused_weights() {
 #if USE_NPU
   if (!_qkv_weight.defined()) {
@@ -445,6 +481,12 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen3Attention::forward(
   //LOG(INFO) << "Attention Output";
   attn_output = attn_output.reshape({batch_size, seq_len, -1}).contiguous();
   attn_output = this->o_proj(attn_output);
+  if (_attention_tp && _attention_tp->getSize() > 1) {
+    std::vector<torch::Tensor> tensors{attn_output};
+    c10d::AllreduceOptions options;
+    options.reduceOp = c10d::ReduceOp::SUM;
+    TORCH_CHECK(_attention_tp->allreduce(tensors, options)->wait(), "Attention allreduce failed");
+  }
   return {attn_output, attn_weights};
 }
 
@@ -531,7 +573,8 @@ Qwen3DecoderLayer::Qwen3DecoderLayer(
   float rms_norm_eps,
   KVCache *kv_cache /*= NULL*/,
   torch::TensorOptions tensor_options /*= torch::TensorOptions()*/,
-  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/
+  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/,
+  c10::intrusive_ptr<c10d::Backend> attention_tp /*= nullptr*/
   ) {
   this->input_layernorm = register_module("input_layernorm", std::make_shared<RMSNorm>(hidden_size, rms_norm_eps));
   this->self_attn = register_module("self_attn", std::make_shared<Qwen3Attention>(
@@ -541,7 +584,8 @@ Qwen3DecoderLayer::Qwen3DecoderLayer(
     head_dim,
     rms_norm_eps,
     kv_cache,
-    tensor_options
+    tensor_options,
+    attention_tp
     ));
   this->post_attention_layernorm = register_module("post_attention_layernorm", std::make_shared<RMSNorm>(hidden_size, rms_norm_eps));
   this->mlp = register_module("mlp", std::make_shared<Qwen3MLP>(hidden_size, intermediate_size, tensor_options, mlp_tp));
@@ -742,7 +786,8 @@ Qwen3Model::Qwen3Model(
   float rms_norm_eps,
   KVCache *kv_cache /*= NULL*/,
   torch::TensorOptions tensor_options /*= torch::TensorOptions()*/,
-  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/
+  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/,
+  c10::intrusive_ptr<c10d::Backend> attention_tp /*= nullptr*/
   ) {
   _kv_cache = kv_cache;
   this->embed_tokens = register_module("embed_tokens", make_embedding(
@@ -760,7 +805,8 @@ Qwen3Model::Qwen3Model(
       rms_norm_eps,
       kv_cache,
       tensor_options,
-      mlp_tp
+      mlp_tp,
+      attention_tp
       ));
   }
 
@@ -955,7 +1001,8 @@ Qwen3ForCausalLM::Qwen3ForCausalLM(
   float rms_norm_eps,
   KVCache *kv_cache /*= NULL*/,
   torch::TensorOptions tensor_options /*= torch::TensorOptions()*/,
-  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/
+  c10::intrusive_ptr<c10d::Backend> mlp_tp /*= nullptr*/,
+  c10::intrusive_ptr<c10d::Backend> attention_tp /*= nullptr*/
   ) {
   this->model = register_module("model", std::make_shared<Qwen3Model>(
     vocab_size,
@@ -968,7 +1015,8 @@ Qwen3ForCausalLM::Qwen3ForCausalLM(
     rms_norm_eps,
     kv_cache,
     tensor_options,
-    mlp_tp
+    mlp_tp,
+    attention_tp
     ));
 
   this->lm_head = register_module("lm_head", make_linear(
