@@ -46,3 +46,5 @@
 | 2026-12-04 | continuous batching V1: prefill/decode分队列执行,先对新请求执行prefill(max_batch_size不够就排队),再对活跃请求执行decode |
 | 2026-12-07 | model_utils基础类支持按rank分配module |
 | 2026-12-08 | mlp支持tp(仅基础组件,多线程模式) |
+| 2026-12-08 | attention支持tp 0.1(仅基础组件,多线程模式,不支持kv cache,batch=1) |
+| 2026-12-08 | attention支持tp 0.2(仅基础组件,多线程模式,不支持kv cache) |

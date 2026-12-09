@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.12.08 11:31:49
+ * Last modified: 2026.12.08 12:32:25
  *
 \****************************************************/
 
@@ -951,7 +951,7 @@ TEST(Qwen3TensorParallel, AttentionNoCache) {
     const auto& parallel = parallels[rank];
     auto* full_layer = static_cast<Qwen3DecoderLayer*>(single->model->layers[0].get());
     auto* tp_layer = static_cast<Qwen3DecoderLayer*>(parallel->model->layers[0].get());
-    // Keep the full-head FP32 reference within CANN RoPE BNSD shape limits.
+    // Batch 1.
     for (int length : {1, 7, 31}) {
       for (int position_offset : {0, 11}) {
         auto hidden_states = ((torch::arange(length * hidden, torch::kFloat32).remainder(37) - 18) / 32).view({1, length, hidden}).to(device, dtype);
@@ -964,7 +964,22 @@ TEST(Qwen3TensorParallel, AttentionNoCache) {
         EXPECT_TRUE(check_close(label, actual, expected, tolerance, tolerance));
       }
     }
+    // Batch 2: per-row positions match Model.forward(batch).
+    const int batch_size = 2;
+    for (int length : {1, 7, 31}) {
+      for (int position_offset : {0, 11}) {
+        auto hidden_states = ((torch::arange(batch_size * length * hidden, torch::kFloat32).remainder(37) - 18) / 32).view({batch_size, length, hidden}).to(device, dtype);
+        auto positions = torch::arange(position_offset, position_offset + length, torch::TensorOptions().dtype(torch::kInt64).device(device)).unsqueeze(0).expand({batch_size, length});
+        auto [cos, sin] = single->model->rotary_emb->forward(hidden_states, positions);
+        auto mask = torch::ones({length, length}, torch::TensorOptions().dtype(torch::kBool).device(device)).triu(1).view({1, 1, length, length});
+        auto expected = std::get<0>(full_layer->self_attn->forward(hidden_states, {cos, sin}, mask)).cpu().to(torch::kFloat32);
+        auto actual = std::get<0>(tp_layer->self_attn->forward(hidden_states, {cos, sin}, mask)).cpu().to(torch::kFloat32);
+        const auto label = "Attention TP batch=2 rank=" + std::to_string(rank) + " length=" + std::to_string(length) + " position=" + std::to_string(position_offset);
+        EXPECT_TRUE(check_close(label, actual, expected, tolerance, tolerance));
+      }
+    }
     // Recompute the full prefix each step; no KV cache or sampling divergence.
+    // Batch 1
     std::vector<int64_t> prompt{1, 4, 9};
     auto expected = single->forward(prompt).cpu().to(torch::kFloat32);
     auto actual = parallel->forward(prompt).cpu().to(torch::kFloat32);
@@ -974,6 +989,20 @@ TEST(Qwen3TensorParallel, AttentionNoCache) {
       expected = single->forward(prompt).cpu().to(torch::kFloat32);
       actual = parallel->forward(prompt).cpu().to(torch::kFloat32);
       EXPECT_TRUE(check_close("Attention TP full-model no-cache step=" + std::to_string(step),
+                              actual, expected, tolerance, logits_atol));
+    }
+    // Recompute the full prefix each step; no KV cache or sampling divergence.
+    // Batch 2
+    std::vector<std::vector<int64_t>> batch_prompts{{1, 4, 9}, {2, 6, 11, 15, 23}};
+    expected = single->forward(batch_prompts).cpu().to(torch::kFloat32);
+    actual = parallel->forward(batch_prompts).cpu().to(torch::kFloat32);
+    EXPECT_TRUE(check_close("Attention TP full-model batch=2 prefill", actual, expected, tolerance, logits_atol));
+    for (int step = 0; step < 4; ++step) {
+      batch_prompts[0].push_back(3 + step * 7);
+      batch_prompts[1].push_back(16 + step * 7);
+      expected = single->forward(batch_prompts).cpu().to(torch::kFloat32);
+      actual = parallel->forward(batch_prompts).cpu().to(torch::kFloat32);
+      EXPECT_TRUE(check_close("Attention TP full-model batch=2 no-cache step=" + std::to_string(step),
                               actual, expected, tolerance, logits_atol));
     }
     torch::npu::synchronize(devices[rank]);
