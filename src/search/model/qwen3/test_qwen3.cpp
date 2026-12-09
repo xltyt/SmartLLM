@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.12.08 12:32:25
+ * Last modified: 2026.12.09 03:21:52
  *
 \****************************************************/
 
@@ -886,8 +886,6 @@ TEST(Qwen3TensorParallel, AttentionNoCache) {
     EXPECT_THROW(Qwen3Attention(hidden, 3, 2, head_dim, eps, nullptr, options, groups[rank]), c10::Error);
     EXPECT_THROW(Qwen3Attention(hidden, 6, 3, head_dim, eps, nullptr, options, groups[rank]), c10::Error);
     EXPECT_THROW(Qwen3Attention(hidden, 6, 4, head_dim, eps, nullptr, options, groups[rank]), c10::Error);
-    KVCache cache(1, 1, kv_heads, head_dim, 1, dtype, device);
-    EXPECT_THROW(Qwen3Attention(hidden, heads, kv_heads, head_dim, eps, &cache, options, groups[rank]), c10::Error);
     auto make_model = [&](c10::intrusive_ptr<c10d::Backend> tp) {
       auto model = std::make_unique<Qwen3ForCausalLM>(
         config["vocab_size"],
@@ -1024,6 +1022,161 @@ TEST(Qwen3TensorParallel, AttentionNoCache) {
     c10_npu::NPUGuard guard(devices[rank]);
     parallels[rank].reset();
     singles[rank].reset();
+    groups[rank].reset();
+  }
+}
+
+// Full-model Attention TP with rank-local KV cache; MLP stays replicated.
+// --tp_devices=0,1 --gtest_filter=Qwen3TensorParallel.AttentionKVCache --tp_model_path=/data/models/Qwen3-4B/ --dtype=fp32
+TEST(Qwen3TensorParallel, AttentionKVCache) {
+  if (FLAGS_tp_devices.empty()) {
+    GTEST_SKIP() << "Requires --tp_devices with two logical NPU IDs";
+  }
+  if (FLAGS_tp_model_path.empty()) {
+    GTEST_SKIP() << "Requires --tp_model_path with model path";
+  }
+  const auto dtype = FLAGS_dtype == "fp32" ? torch::kFloat32 : torch::kBFloat16;
+  const double rtol = FLAGS_dtype == "fp32" ? 1e-4 : 0.03;
+  const double logits_atol = FLAGS_dtype == "fp32" ? 1e-4 : 0.15;
+  std::array<int, 2> devices{};
+  std::istringstream input(FLAGS_tp_devices);
+  char separator = 0;
+  ASSERT_TRUE(input >> devices[0] >> separator >> devices[1]);
+  ASSERT_EQ(separator, ',');
+  ASSERT_TRUE((input >> std::ws).eof());
+  ASSERT_GE(devices[0], 0);
+  ASSERT_GE(devices[1], 0);
+  ASSERT_NE(devices[0], devices[1]);
+  ASSERT_FALSE(FLAGS_decode_graph) << "AttentionKVCache tests eager execution only";
+  // Initialize the process runtime once; worker threads only select their device.
+  if (!npu_initialized) {
+    torch_npu::init_npu(devices[0]);
+    npu_initialized = true;
+  }
+  auto store = c10::make_intrusive<c10d::HashStore>();
+  store->setTimeout(std::chrono::seconds(120));
+  std::array<c10::intrusive_ptr<c10d_npu::ProcessGroupHCCL>, 2> groups;
+  for (int rank = 0; rank < 2; ++rank) {
+    c10_npu::NPUGuard guard(devices[rank]);
+    auto options = c10d_npu::ProcessGroupHCCL::Options::create();
+    options->timeout = std::chrono::seconds(120);
+    options->opTimeout = std::chrono::seconds(120);
+    // Each thread owns one rank; neither group is a process-wide default group.
+    options->global_ranks_in_group = {0, 1};
+    options->group_id = "attention_tp_kv_cache";
+    groups[rank] = c10::make_intrusive<c10d_npu::ProcessGroupHCCL>(store, rank, 2, options);
+  }
+  const auto config = nlohmann::json::parse(std::ifstream(FLAGS_tp_model_path + "/config.json"));
+  const int layers = config["num_hidden_layers"];
+  const int hidden = config["hidden_size"];
+  const int kv_heads = config["num_key_value_heads"];
+  const int head_dim = config["head_dim"];
+  const int intermediate = config["intermediate_size"];
+  std::array<std::unique_ptr<KVCache>, 2> single_caches, parallel_caches;
+  std::array<std::unique_ptr<Qwen3ForCausalLM>, 2> singles, parallels;
+  std::vector<WeightTarget> load_targets;
+  for (int rank = 0; rank < 2; ++rank) {
+    const auto device = torch::Device("npu:" + std::to_string(devices[rank]));
+    c10_npu::NPUGuard guard(device);
+    const auto options = torch::TensorOptions().dtype(dtype).device(device);
+    // Cache heads follow the same contiguous head shard as Attention weights.
+    single_caches[rank] = std::make_unique<KVCache>(layers, 2, kv_heads, head_dim, 16, dtype, device);
+    parallel_caches[rank] = std::make_unique<KVCache>(layers, 2, kv_heads / 2, head_dim, 16, dtype, device);
+    auto make_model = [&](KVCache& cache, c10::intrusive_ptr<c10d::Backend> tp) {
+      auto model = std::make_unique<Qwen3ForCausalLM>(
+        config["vocab_size"],
+        hidden,
+        layers,
+        config["num_attention_heads"],
+        kv_heads,
+        head_dim,
+        intermediate,
+        config["rms_norm_eps"],
+        &cache,
+        options,
+        nullptr,
+        tp
+        );
+      model->to(device, dtype);
+      return model;
+    };
+    singles[rank] = make_model(*single_caches[rank], nullptr);
+    parallels[rank] = make_model(*parallel_caches[rank], groups[rank]);
+    load_targets.push_back({*singles[rank]});
+    load_targets.push_back({*parallels[rank], Qwen3Attention::weight_filter(rank, 2)});
+  }
+  // Read each checkpoint shard once for all four models on the two ranks.
+  load_module_from_safetensors_dir(load_targets, FLAGS_tp_model_path);
+  for (int rank = 0; rank < 2; ++rank) {
+    c10_npu::NPUGuard guard(devices[rank]);
+    torch::NoGradGuard no_grad;
+    for (auto* model : {singles[rank].get(), parallels[rank].get()}) {
+      if (config.value("tie_word_embeddings", false)) {
+        model->lm_head->weight.copy_(model->model->embed_tokens->weight);
+      }
+      model->eval();
+      model->prepare_fused_weights();
+    }
+  }
+  auto run_rank = [&](int rank) {
+    c10_npu::NPUGuard guard(devices[rank]);
+    torch::NoGradGuard no_grad;
+    const auto device = torch::Device("npu:" + std::to_string(devices[rank]));
+    const auto& single = singles[rank];
+    const auto& parallel = parallels[rank];
+    // Batch 1: prefill and ordinary eager KV append.
+    single_caches[rank]->set_batch_size(1);
+    parallel_caches[rank]->set_batch_size(1);
+    const std::vector<int64_t> prompt{1, 4, 9};
+    auto expected = single->forward(prompt).cpu().to(torch::kFloat32);
+    auto actual = parallel->forward(prompt).cpu().to(torch::kFloat32);
+    EXPECT_TRUE(check_close("KV TP batch=1 prefill", actual, expected, rtol, logits_atol));
+    for (int step = 0; step < 4; ++step) {
+      expected = single->forward({3 + step * 7}, 1, 3 + step).cpu().to(torch::kFloat32);
+      actual = parallel->forward({3 + step * 7}, 1, 3 + step).cpu().to(torch::kFloat32);
+      EXPECT_TRUE(check_close("KV TP batch=1 decode=" + std::to_string(step), actual, expected, rtol, logits_atol));
+    }
+    // Batch 2: padded prefill and static KV writes at each row's position.
+    single_caches[rank]->reset();
+    parallel_caches[rank]->reset();
+    single_caches[rank]->set_batch_size(2);
+    parallel_caches[rank]->set_batch_size(2);
+    // Fixed tokens isolate TP errors from autoregressive sampling differences.
+    const std::vector<std::vector<int64_t>> prompts{{1, 4, 9}, {2, 6, 11, 15, 23}};
+    expected = single->forward(prompts).cpu().to(torch::kFloat32);
+    actual = parallel->forward(prompts).cpu().to(torch::kFloat32);
+    EXPECT_TRUE(check_close("KV TP batch=2 prefill", actual, expected, rtol, logits_atol));
+    auto ids_options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+    for (int step = 0; step < 4; ++step) {
+      auto ids = torch::tensor({3 + step * 7, 16 + step * 7}, ids_options).view({2, 1});
+      auto positions = torch::tensor({3 + step, 5 + step}, ids_options);
+      DecodeContext context{positions, 16};
+      expected = single->forward_static_decode(ids, context).cpu().to(torch::kFloat32);
+      actual = parallel->forward_static_decode(ids, context).cpu().to(torch::kFloat32);
+      EXPECT_TRUE(check_close("KV TP batch=2 decode=" + std::to_string(step), actual, expected, rtol, logits_atol));
+    }
+    torch::npu::synchronize(devices[rank]);
+  };
+  std::array<std::thread, 2> workers;
+  for (int rank = 0; rank < 2; ++rank) {
+    workers[rank] = std::thread([&, rank] {
+      try {
+        run_rank(rank);
+      }
+      catch (const std::exception& error) {
+        ADD_FAILURE() << "rank=" << rank << ": " << error.what();
+      }
+    });
+  }
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  for (int rank = 0; rank < 2; ++rank) {
+    c10_npu::NPUGuard guard(devices[rank]);
+    parallels[rank].reset();
+    singles[rank].reset();
+    parallel_caches[rank].reset();
+    single_caches[rank].reset();
     groups[rank].reset();
   }
 }

@@ -59,7 +59,7 @@ private:
 	int _num_key_value_groups = 0;
   KVCache *_kv_cache = NULL;
   torch::Tensor _qkv_weight;
-  // This first Attention TP path supports no KV cache.
+  // Each rank caches only its local KV heads.
   c10::intrusive_ptr<c10d::Backend> _attention_tp;
 };
 

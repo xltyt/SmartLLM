@@ -60,8 +60,6 @@ Qwen3Attention::Qwen3Attention(
                 num_heads % num_kv_heads == 0 &&
                 num_heads % tp_size == 0 && num_kv_heads % tp_size == 0,
                 "Attention Q/KV heads must form complete GQA groups and be divisible by TP size");
-    TORCH_CHECK(tp_size == 1 || kv_cache == nullptr,
-                "Attention TP currently supports no KV cache");
   }
   num_heads /= tp_size;
   num_kv_heads /= tp_size;

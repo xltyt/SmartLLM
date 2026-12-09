@@ -23,7 +23,7 @@ public:
   KVCache(
     int num_layers,
     int batch_size,
-    int num_kv_heads,
+    int num_kv_heads,  // Local KV heads when used with Attention TP.
     int head_dim,
     int max_seq_len,
     torch::Dtype dtype = torch::kFloat32,
