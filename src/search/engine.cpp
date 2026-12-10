@@ -40,16 +40,22 @@ static bool needs_profile_signal_workaround() {
 static aclprofConfig* init_profile(
   const std::string& profile_dir,
   std::string& session_dir,
-  bool preserve_sigint
+  bool preserve_sigint,
+  const std::vector<int>& tp_devices
   ) {
   std::filesystem::create_directories(profile_dir);
   // Each collection owns a directory, so export cannot touch earlier sessions.
   auto pattern = (std::filesystem::absolute(profile_dir) / "session-XXXXXX").string();
   TORCH_CHECK(mkdtemp(&pattern[0]) != nullptr, "Cannot create profiling session directory");
   session_dir = pattern;
-  int32_t device_id = 0;
-  auto ret = aclrtGetDevice(&device_id);
-  TORCH_CHECK(ret == ACL_SUCCESS, "aclrtGetDevice failed: ", ret);
+  std::vector<uint32_t> devices(tp_devices.begin(), tp_devices.end());
+  aclError ret;
+  if (devices.empty()) {
+    int32_t device_id = 0;
+    ret = aclrtGetDevice(&device_id);
+    TORCH_CHECK(ret == ACL_SUCCESS, "aclrtGetDevice failed: ", ret);
+    devices.push_back(static_cast<uint32_t>(device_id));
+  }
   if (preserve_sigint) {
     struct sigaction saved{};
     TORCH_CHECK(sigaction(SIGINT, nullptr, &saved) == 0, "Cannot save SIGINT handler");
@@ -61,16 +67,32 @@ static aclprofConfig* init_profile(
     ret = aclprofInit(session_dir.c_str(), session_dir.size());
   }
   TORCH_CHECK(ret == ACL_SUCCESS, "aclprofInit failed: ", ret);
-  uint32_t devices[] = {static_cast<uint32_t>(device_id)};
-  auto* config = aclprofCreateConfig(devices, 1, ACL_AICORE_NONE, nullptr,
-    ACL_PROF_ACL_API | ACL_PROF_TASK_TIME | ACL_PROF_RUNTIME_API |
-    ACL_PROF_AICPU | ACL_PROF_TRAINING_TRACE);
+  uint64_t data_types =
+    ACL_PROF_ACL_API |
+    ACL_PROF_TASK_TIME |
+    ACL_PROF_RUNTIME_API |
+    ACL_PROF_AICPU |
+    ACL_PROF_TRAINING_TRACE;
+  if (!tp_devices.empty()) {
+    data_types |= ACL_PROF_HCCL_TRACE;
+  }
+  auto* config = aclprofCreateConfig(
+    devices.data(),
+    static_cast<uint32_t>(devices.size()),
+    ACL_AICORE_NONE,
+    nullptr,
+    data_types
+    );
   if (!config) {
     aclprofFinalize();
     TORCH_CHECK(false, "aclprofCreateConfig failed");
   }
+  for (size_t rank = 0; rank < tp_devices.size(); ++rank) {
+    LOG(INFO) << "Profiling TP rank=" << rank << " device=" << tp_devices[rank] << " session=" << session_dir;
+  }
   return config;
 }
+
 #endif
 
 // Token boundaries can split a UTF-8 character. Hold an incomplete suffix;
@@ -126,8 +148,8 @@ Engine::Engine(
   std::string primary_device = device;
   if (!tp_devices.empty()) {
 #if USE_NPU
-    if (decode_graph || !profile_dir.empty()) {
-      throw std::invalid_argument("Threaded TP requires decode_graph=false and an empty profile_dir");
+    if (decode_graph) {
+      throw std::invalid_argument("Threaded TP requires decode_graph=false");
     }
     std::set<int> ids;
     mycommon::str_split_int(tp_devices, ",", ids);
@@ -300,7 +322,7 @@ void Engine::run(
     // Profiling must be initialized before model loading and graph capture.
     if (!profile_dir.empty()) {
       preserve_profile_sigint = needs_profile_signal_workaround();
-      profile_config = init_profile(profile_dir, session_dir, preserve_profile_sigint);
+      profile_config = init_profile(profile_dir, session_dir, preserve_profile_sigint, tp_devices);
     }
     const auto dtype = torch::kBFloat16;
 #else
@@ -383,9 +405,16 @@ void Engine::run(
         if (start == profiling) {
           throw std::invalid_argument(start ? "Profiling is already active" : "Profiling is not active");
         }
-        torch::npu::synchronize();
+        if (tp_devices.empty()) {
+          torch::npu::synchronize();
+        }
+        else {
+          for (int id : tp_devices) {
+            torch::npu::synchronize(id);
+          }
+        }
         if (start && !profile_config) {
-          profile_config = init_profile(profile_dir, session_dir, preserve_profile_sigint);
+          profile_config = init_profile(profile_dir, session_dir, preserve_profile_sigint, tp_devices);
         }
         aclError ret;
         if (start) {
