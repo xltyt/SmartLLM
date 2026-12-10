@@ -44,7 +44,8 @@ public:
     bool decode_graph,
     int max_batch_size = 1,
     const std::string& profile_dir = "",
-    int tokenizer_slots = 128
+    int tokenizer_slots = 128,
+    const std::string& tp_devices = ""
     );
   ~Engine();
   // Prompt preparation may throw before enqueue; accepted jobs complete via on_done.
@@ -80,12 +81,13 @@ private:
     std::vector<std::shared_ptr<Job>> prefill_jobs
     );
   void run(
-    std::string model_path,
-    std::string device,
+    const std::string& model_path,
+    const std::string& device,
     int max_seq_len,
     bool decode_graph,
     int max_batch_size,
-    std::string profile_dir,
+    const std::string& profile_dir,
+    const std::vector<int>& tp_devices,
     std::promise<void> ready
     );
 

@@ -1,12 +1,11 @@
 #include "engine.h"
-#include "runner.h"
-#include "token/qwen_token.h"
 #include <timer.h>
 #include <algorithm>
 #include <stdexcept>
 #include <cstdlib>
 #include <chrono>
 #include <iomanip>
+#include <set>
 #if USE_NPU
 #include <torch_npu/torch_npu.h>
 #include <acl/acl.h>
@@ -16,6 +15,9 @@
 #elif USE_GPU
 #include <torch/cuda.h>
 #endif
+#include <string_utils.h>
+#include "runner.h"
+#include "token/qwen_token.h"
 
 #if USE_NPU
 // CANN before 9.1.0-beta.2 repeatedly saves its own SIGINT handler in ProfStart;
@@ -112,10 +114,32 @@ Engine::Engine(
   bool decode_graph,
   int max_batch_size,
   const std::string& profile_dir,
-  int tokenizer_slots
-  ) : _max_seq_len(max_seq_len) {
+  int tokenizer_slots,
+  const std::string& tp_devices
+  ) : 
+  _max_seq_len(max_seq_len) {
+
   if (max_batch_size <= 0) {
     throw std::invalid_argument("max_batch_size must be positive");
+  }
+  std::vector<int> devices;
+  std::string primary_device = device;
+  if (!tp_devices.empty()) {
+#if USE_NPU
+    if (decode_graph || !profile_dir.empty()) {
+      throw std::invalid_argument("Threaded TP requires decode_graph=false and an empty profile_dir");
+    }
+    std::set<int> ids;
+    mycommon::str_split_int(tp_devices, ",", ids);
+    if (ids.size() < 2 || *ids.begin() < 0) {
+      throw std::invalid_argument("TP requires at least two nonnegative device IDs");
+    }
+    devices.assign(ids.begin(), ids.end());
+    primary_device = "npu:" + std::to_string(devices.front());
+    LOG(INFO) << "Engine::Engine NPU[" << std::to_string(devices.front()) << "]";
+#else
+    throw std::invalid_argument("Threaded TP requires an NPU build");
+#endif
   }
   _tokenizer = std::make_unique<QwenToken>(model_path, tokenizer_slots);
   std::promise<void> ready;
@@ -124,11 +148,12 @@ Engine::Engine(
     &Engine::run,
     this,
     model_path,
-    device,
+    primary_device,
     max_seq_len,
     decode_graph,
     max_batch_size,
     profile_dir,
+    std::move(devices),
     std::move(ready)
     );
   try {
@@ -191,8 +216,10 @@ static std::vector<int64_t> prepare_prompt(
   const std::string prompt = "<|im_start|>user\n" + request.prompt +
     "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
   auto ids = tokenizer.encode(prompt);
-  if (ids.empty() || ids.size() > static_cast<size_t>(capacity) ||
-      request.max_tokens - 1 > capacity - static_cast<int64_t>(ids.size())) {
+  if (ids.empty() ||
+      ids.size() > static_cast<size_t>(capacity) ||
+      request.max_tokens - 1 > capacity - static_cast<int64_t>(ids.size())
+      ) {
     throw std::invalid_argument("prompt and max_tokens exceed max_seq_len, or prompt is empty");
   }
   return std::vector<int64_t>(ids.begin(), ids.end());
@@ -247,12 +274,13 @@ void Engine::log_stats(int64_t kv_capacity) {
 }
 
 void Engine::run(
-  std::string model_path,
-  std::string device,
+  const std::string& model_path,
+  const std::string& device,
   int max_seq_len,
   bool decode_graph,
   int max_batch_size,
-  std::string profile_dir,
+  const std::string& profile_dir,
+  const std::vector<int>& tp_devices,
   std::promise<void> ready
   ) {
   bool initialized = false;
@@ -282,7 +310,7 @@ void Engine::run(
     const auto dtype = torch::kHalf;
 #endif
     // Runner is destroyed on the inference thread before NPU finalization.
-    Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size);
+    Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size, tp_devices);
     auto& tokenizer = *_tokenizer;
     if (decode_graph) {
       // Capture every allowed batch before ready: requests only replay these graphs.

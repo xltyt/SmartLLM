@@ -2,6 +2,13 @@
 #include "utils/model_utils.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
+#include <set>
+#if USE_NPU
+#include <torch_npu/torch_npu.h>
+#include <torch_npu/csrc/core/npu/NPUGuard.h>
+#include <torch_npu/csrc/distributed/ProcessGroupHCCL.hpp>
+#include <torch/csrc/distributed/c10d/HashStore.hpp>
+#endif
 
 Runner::Runner(
   const std::string& model_path,
@@ -9,7 +16,48 @@ Runner::Runner(
   torch::Dtype dtype,
   int max_seq_len,
   bool decode_graph,
-  int max_batch_size
+  int max_batch_size,
+  const std::vector<int>& tp_devices
+  ) {
+  if (!tp_devices.empty()) {
+    TORCH_CHECK(tp_devices.size() >= 2, "TP requires at least two devices");
+    TORCH_CHECK(device.is_privateuseone() && device.index() == tp_devices.front(), "TP Runner device must be the first NPU in tp_devices");
+    TORCH_CHECK(!decode_graph, "Threaded TP currently requires decode_graph=false");
+    std::set<int> unique;
+    for (int id : tp_devices) {
+      TORCH_CHECK(id >= 0 && unique.insert(id).second, "TP devices must be distinct nonnegative IDs");
+    }
+    start_tp_workers(model_path, dtype, max_seq_len, max_batch_size, tp_devices);
+  }
+  else {
+    initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, nullptr);
+  }
+}
+
+Runner::Runner(
+  const std::string& model_path,
+  torch::Device device,
+  torch::Dtype dtype,
+  int max_seq_len,
+  bool decode_graph,
+  int max_batch_size,
+  c10::intrusive_ptr<c10d::Backend> tp
+  ) {
+  initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, tp);
+}
+
+Runner::~Runner() {
+  stop_tp_workers();
+}
+
+void Runner::initialize(
+  const std::string& model_path,
+  torch::Device device,
+  torch::Dtype dtype,
+  int max_seq_len,
+  bool decode_graph,
+  int max_batch_size,
+  c10::intrusive_ptr<c10d::Backend> tp
   ) {
   TORCH_CHECK(max_batch_size > 0, "Runner max batch size must be positive");
 #if USE_GPU
@@ -22,12 +70,16 @@ Runner::Runner(
   std::ifstream config_file(model_path + "/config.json");
   TORCH_CHECK(config_file.is_open(), "Cannot open model config: ", model_path, "/config.json");
   auto config = nlohmann::json::parse(config_file);
+  const int tp_size = tp ? tp->getSize() : 1;
+  const int kv_heads = config["num_key_value_heads"];
+  TORCH_CHECK(tp_size > 0 && kv_heads > 0 && kv_heads % tp_size == 0, "KV heads must be divisible by TP size");
+  
   _max_seq_len = max_seq_len;
   _vocab_size = config["vocab_size"].get<int64_t>();
   _kv_cache = std::make_unique<KVCache>(
     config["num_hidden_layers"],
     max_batch_size,
-    config["num_key_value_heads"],
+    kv_heads / tp_size,
     config["head_dim"],
     max_seq_len,
     dtype,
@@ -46,9 +98,24 @@ Runner::Runner(
     config["intermediate_size"],
     config["rms_norm_eps"],
     _kv_cache.get(),
-    options
+    options,
+    tp,
+    tp
     );
-  load_module_from_safetensors_dir(*_model, model_path);
+  if (tp_size > 1) {
+    auto attention_filter = Qwen3Attention::weight_filter(tp->getRank(), tp_size);
+    auto mlp_filter = Qwen3ForCausalLM::weight_filter(tp->getRank(), tp_size);
+    load_module_from_safetensors_dir(std::vector<WeightTarget>{{
+      *_model,
+      [attention_filter, mlp_filter](const std::string& name, torch::Tensor& weight) {
+        return attention_filter(name, weight) && 
+               mlp_filter(name, weight);
+      }
+    }}, model_path);
+  }
+  else {
+    load_module_from_safetensors_dir(*_model, model_path);
+  }
   {
     torch::NoGradGuard no_grad;
     if (config["tie_word_embeddings"]) {
@@ -79,7 +146,150 @@ Runner::Runner(
   }
 }
 
+// One synchronous command at a time, issued by Engine's inference thread.
+// All ranks see the same inputs and collective order; only rank 0 returns logits.
+void Runner::start_tp_workers(
+  const std::string& path,
+  torch::Dtype dtype,
+  int capacity,
+  int batch,
+  const std::vector<int>& devices
+  ) {
+#if USE_NPU
+  auto store = c10::make_intrusive<c10d::HashStore>();
+  store->setTimeout(std::chrono::seconds(120));
+  _tp_pending = devices.size();
+  try {
+    for (size_t rank = 0; rank < devices.size(); ++rank) {
+      _tp_workers.emplace_back([this, rank, store, path, dtype, capacity, batch, devices] {
+        bool ready = false;
+        try {
+          c10_npu::NPUGuard guard(devices[rank]);
+          torch::NoGradGuard no_grad;
+          auto options = c10d_npu::ProcessGroupHCCL::Options::create();
+          options->timeout = std::chrono::seconds(120);
+          options->opTimeout = std::chrono::seconds(120);
+          for (size_t i = 0; i < devices.size(); ++i) {
+            options->global_ranks_in_group.push_back(i);
+          }
+          options->group_id = "runner_tp_threads";
+          auto group = c10::make_intrusive<c10d_npu::ProcessGroupHCCL>(
+            store,
+            rank,
+            devices.size(),
+            options
+            );
+          Runner runner(
+            path,
+            torch::Device("npu:" + std::to_string(devices[rank])),
+            dtype,
+            capacity,
+            false,
+            batch,
+            group
+            );
+          torch::npu::synchronize(devices[rank]);
+          LOG(INFO) << "TP worker ready: rank=" << rank << " device=" << devices[rank] << " thread=" << std::this_thread::get_id();
+          std::unique_lock<std::mutex> lock(_tp_mutex);
+          ready = true;
+          --_tp_pending;
+          _tp_condition.notify_all();
+          size_t seen = 0;
+          while (true) {
+            _tp_condition.wait(lock, [&] {
+              return _tp_stopping || _tp_generation != seen;
+            });
+            if (_tp_stopping) {
+              break;
+            }
+            seen = _tp_generation;
+            auto work = _tp_task;
+            lock.unlock();
+            torch::Tensor output;
+            std::exception_ptr failure;
+            try {
+              output = work(runner);
+              // Engine consumes rank 0's tensor from a different host thread.
+              torch::npu::synchronize(devices[rank]);
+            }
+            catch (...) {
+              failure = std::current_exception();
+            }
+            lock.lock();
+            if (failure && !_tp_error) {
+              _tp_error = failure;
+            }
+            if (rank == 0) {
+              _tp_result = std::move(output);
+            }
+            --_tp_pending;
+            _tp_condition.notify_all();
+          }
+        }
+        catch (...) {
+          std::lock_guard<std::mutex> lock(_tp_mutex);
+          if (!_tp_error) {
+            _tp_error = std::current_exception();
+          }
+          if (!ready) {
+            --_tp_pending;
+          }
+          _tp_condition.notify_all();
+        }
+      });
+    }
+    std::unique_lock<std::mutex> lock(_tp_mutex);
+    _tp_condition.wait(lock, [&] { return _tp_pending == 0; });
+    if (_tp_error) {
+      std::rethrow_exception(_tp_error);
+    }
+  }
+  catch (...) {
+    stop_tp_workers();
+    throw;
+  }
+#else
+  TORCH_CHECK(false, "Tensor parallel Runner requires an NPU build");
+#endif
+}
+
+void Runner::stop_tp_workers() {
+  {
+    std::lock_guard<std::mutex> lock(_tp_mutex);
+    _tp_stopping = true;
+  }
+  _tp_condition.notify_all();
+  for (auto& worker : _tp_workers) {
+    worker.join();
+  }
+}
+
+torch::Tensor Runner::run_tp(std::function<torch::Tensor(Runner&)> work) {
+  std::unique_lock<std::mutex> lock(_tp_mutex);
+  // Do not reuse a communicator after a rank failed partway through a step.
+  if (_tp_error) {
+    std::rethrow_exception(_tp_error);
+  }
+  _tp_task = std::move(work);
+  _tp_pending = _tp_workers.size();
+  ++_tp_generation;
+  _tp_condition.notify_all();
+  _tp_condition.wait(lock, [&] {
+    return _tp_pending == 0;
+  });
+  _tp_task = {};
+  if (_tp_error) {
+    std::rethrow_exception(_tp_error);
+  }
+  return _tp_result;
+}
+
 torch::Tensor Runner::prefill(const std::vector<int64_t>& input_ids) {
+  if (!_tp_workers.empty()) {
+    return run_tp([&](Runner& runner) {
+      return runner.prefill(input_ids);
+    });
+  }
   TORCH_CHECK(!input_ids.empty() && input_ids.size() <= static_cast<size_t>(_max_seq_len),
               "Prompt must be nonempty and fit in the KV cache");
   for (int64_t token : input_ids) {
@@ -91,6 +301,11 @@ torch::Tensor Runner::prefill(const std::vector<int64_t>& input_ids) {
 }
 
 torch::Tensor Runner::decode(int64_t token_id, int64_t position) {
+  if (!_tp_workers.empty()) {
+    return run_tp([&](Runner& runner) {
+      return runner.decode(token_id, position);
+    });
+  }
   TORCH_CHECK(_batch_size == 1, "Scalar decode requires a single-row prefill");
   TORCH_CHECK(position >= 0 && position < _max_seq_len, "Decode position exceeds KV capacity");
   TORCH_CHECK(token_id >= 0 && token_id < _vocab_size, "Decode token is outside the vocabulary");
@@ -108,6 +323,11 @@ torch::Tensor Runner::decode(int64_t token_id, int64_t position) {
 }
 
 torch::Tensor Runner::prefill(const std::vector<std::vector<int64_t>>& input_ids) {
+  if (!_tp_workers.empty()) {
+    return run_tp([&](Runner& runner) {
+      return runner.prefill(input_ids);
+    });
+  }
   TORCH_CHECK(!input_ids.empty() && input_ids.size() <= static_cast<size_t>(_max_batch_size),
               "Prompt batch exceeds Runner max batch size");
   if (input_ids.size() == 1) {
@@ -129,6 +349,11 @@ torch::Tensor Runner::decode(
   const std::vector<int64_t>& token_ids,
   const std::vector<int64_t>& positions
   ) {
+  if (!_tp_workers.empty()) {
+    return run_tp([&](Runner& runner) {
+      return runner.decode(token_ids, positions);
+    });
+  }
   TORCH_CHECK(token_ids.size() == static_cast<size_t>(_batch_size) &&
               positions.size() == token_ids.size(), "Decode rows must match the active KV batch");
   if (token_ids.size() == 1) {
@@ -153,6 +378,11 @@ torch::Tensor Runner::prefill_slots(
   const std::vector<std::vector<int64_t>>& input_ids,
   int64_t first_slot
   ) {
+  if (!_tp_workers.empty()) {
+    return run_tp([&](Runner& runner) {
+      return runner.prefill_slots(input_ids, first_slot);
+    });
+  }
   TORCH_CHECK(first_slot >= 0 && first_slot < _max_batch_size &&
               !input_ids.empty() && input_ids.size() <= static_cast<size_t>(_max_batch_size - first_slot),
               "Prefill slots exceed Runner max batch size");
@@ -180,6 +410,11 @@ torch::Tensor Runner::decode_slots(
   const std::vector<int64_t>& token_ids,
   const std::vector<int64_t>& positions
   ) {
+  if (!_tp_workers.empty()) {
+    return run_tp([&](Runner& runner) {
+      return runner.decode_slots(token_ids, positions);
+    });
+  }
   TORCH_CHECK(!token_ids.empty() && token_ids.size() <= static_cast<size_t>(_max_batch_size) &&
               positions.size() == token_ids.size(), "Invalid decode slot count");
   _batch_size = token_ids.size();
@@ -188,6 +423,13 @@ torch::Tensor Runner::decode_slots(
 }
 
 void Runner::reset() {
+  if (!_tp_workers.empty()) {
+    run_tp([](Runner& runner) {
+      runner.reset();
+      return torch::Tensor();
+    });
+    return;
+  }
   _kv_cache->reset();
 }
   

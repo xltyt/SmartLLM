@@ -5,6 +5,11 @@
 #include <initializer_list>
 #include <string>
 #include <vector>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include "model/qwen3/qwen3.h"
 #include "graph.h"
 
@@ -19,8 +24,10 @@ public:
     torch::Dtype dtype,
     int max_seq_len = 2048,
     bool decode_graph = false,
-    int max_batch_size = 1
+    int max_batch_size = 1,
+    const std::vector<int>& tp_devices = {}
     );
+  ~Runner();
   Runner(const Runner&) = delete;
   Runner& operator=(const Runner&) = delete;
 
@@ -51,6 +58,35 @@ public:
   int64_t replay_count() const;
 
 private:
+  // A rank owns its model/KV and executes only on its persistent worker thread.
+  Runner(
+    const std::string& model_path,
+    torch::Device device,
+    torch::Dtype dtype,
+    int max_seq_len,
+    bool decode_graph,
+    int max_batch_size,
+    c10::intrusive_ptr<c10d::Backend> tp
+    );
+  void initialize(
+    const std::string& model_path,
+    torch::Device device,
+    torch::Dtype dtype,
+    int max_seq_len,
+    bool decode_graph,
+    int max_batch_size,
+    c10::intrusive_ptr<c10d::Backend> tp
+    );
+  void start_tp_workers(
+    const std::string& model_path,
+    torch::Dtype dtype,
+    int max_seq_len,
+    int max_batch_size,
+    const std::vector<int>& devices
+    );
+  void stop_tp_workers();
+  torch::Tensor run_tp(std::function<torch::Tensor(Runner&)> work);
+  
   int64_t _vocab_size;
   int _max_seq_len;
   int _max_batch_size;
@@ -62,6 +98,15 @@ private:
   torch::Tensor _decode_position;
   // Each graph keeps fixed IO and shares the same preallocated KV storage.
   std::vector<std::unique_ptr<DecodeGraph>> _decode_graphs;
+  std::mutex _tp_mutex;
+  std::condition_variable _tp_condition;
+  std::vector<std::thread> _tp_workers;
+  std::function<torch::Tensor(Runner&)> _tp_task;
+  torch::Tensor _tp_result;
+  std::exception_ptr _tp_error;
+  size_t _tp_generation = 0;
+  size_t _tp_pending = 0;
+  bool _tp_stopping = false;
 };
 
 #endif

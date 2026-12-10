@@ -20,6 +20,7 @@ DECLARE_int32(timeout_read);
 DECLARE_bool(ipv6);
 DECLARE_string(model_path);
 DECLARE_string(device);
+DECLARE_string(tp_devices);
 DECLARE_int32(max_seq_len);
 DECLARE_int32(max_batch_size);
 DECLARE_bool(decode_graph);

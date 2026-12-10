@@ -437,7 +437,8 @@ int main(int argc, char *argv[]) {
       FLAGS_decode_graph,
       FLAGS_max_batch_size,
       FLAGS_profile_dir,
-      tokenizer_slots
+      tokenizer_slots,
+      FLAGS_tp_devices
       );
   }
   catch (const std::exception& error) {

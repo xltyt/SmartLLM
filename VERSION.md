@@ -49,3 +49,4 @@
 | 2026-12-08 | attention支持tp 0.1(仅基础组件,多线程模式,不支持kv cache,batch=1) |
 | 2026-12-08 | attention支持tp 0.2(仅基础组件,多线程模式,不支持kv cache) |
 | 2026-12-09 | attention支持tp 0.3(仅基础组件,多线程模式,mlp+attention+kv cache) |
+| 2026-12-10 | tp服务0.1(不支持graph) |

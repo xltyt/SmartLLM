@@ -23,6 +23,7 @@ DEFINE_string(device, "cuda:0", "Inference device");
 #else
 DEFINE_string(device, "cpu", "Inference device");
 #endif
+DEFINE_string(tp_devices, "", "Comma-separated logical NPU IDs for threaded TP, e.g. 0,1; overrides device, eager only");
 DEFINE_int32(max_seq_len, 2048, "KV cache capacity per request");
 DEFINE_int32(max_batch_size, 1, "Maximum active requests for continuous batching (CPU/NPU)");
 DEFINE_bool(decode_graph, false, "Use NPU graph for decode");

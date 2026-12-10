@@ -31,8 +31,11 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <sstream>
 
 DEFINE_bool(decode_graph, false, "Use NPU graph for single-token decode; prefill remains eager");
+DEFINE_string(tp_devices, "", "Two NPU IDs for threaded Runner tests, e.g. 0,1");
+DEFINE_string(tp_model_path, "/data/Qwen3-0.6B", "Checkpoint for threaded Runner tests");
 DEFINE_string(dtype, "fp32", "Computation dtype for Runner/MLP TP tests: fp32 or bf16");
 
 namespace {
@@ -575,6 +578,65 @@ TEST_F(RunnerBatchTest, SlotPrefillPreservesActiveRowsAndReusesGraphs) {
   EXPECT_EQ(runner.capture_count(), captures);
 }
 
+#endif
+
+#if USE_NPU
+TEST(RunnerTensorParallel, SlotsAndLifecycle) {
+  if (FLAGS_tp_devices.empty()) {
+    GTEST_SKIP() << "Requires --tp_devices=0,1";
+  }
+  torch::NoGradGuard no_grad;
+  const auto device = prepare_test_npu();
+  std::istringstream input(FLAGS_tp_devices);
+  int first, second;
+  char comma;
+  ASSERT_TRUE(input >> first >> comma >> second);
+  ASSERT_EQ(comma, ',');
+  ASSERT_TRUE((input >> std::ws).eof());
+  ASSERT_EQ(device.index(), first);
+  const std::vector<int> devices{first, second};
+  const auto& path = FLAGS_tp_model_path;
+  const auto dtype = FLAGS_dtype == "fp32" ? torch::kFloat32 : torch::kBFloat16;
+  const double rtol = FLAGS_dtype == "fp32" ? 1e-4 : 0.03;
+  const double atol = FLAGS_dtype == "fp32" ? 1e-4 : 0.15;
+  EXPECT_THROW(Runner(path, device, dtype, 16, true, 2, devices), c10::Error);
+  EXPECT_THROW(Runner(path, device, dtype, 16, false, 2, std::vector<int>{first, first}), c10::Error);
+  // Every worker must join after initialization fails, before the next startup.
+  EXPECT_THROW(Runner(path + "/missing", device, dtype, 16, false, 2, devices), c10::Error);
+  Runner single(path, device, dtype, 16, false, 2);
+  Runner parallel(path, device, dtype, 16, false, 2, devices);
+  auto compare = [&](const std::string& label, const std::function<torch::Tensor(Runner&)>& step) {
+    auto expected = step(single).cpu().to(torch::kFloat32);
+    auto actual = step(parallel).cpu().to(torch::kFloat32);
+    EXPECT_TRUE(check_close("Threaded Runner " + label, actual, expected, rtol, atol));
+  };
+  compare("scalar prefill", [](Runner& r) { return r.prefill({1, 4, 9}); });
+  compare("scalar decode", [](Runner& r) { return r.decode(3, 3); });
+  for (int run = 0; run < 2; ++run) {
+    single.reset();
+    parallel.reset();
+    compare("batch prefill", [](Runner& r) {
+      return r.prefill(std::vector<std::vector<int64_t>>{{1, 4, 9}, {2, 6, 11, 15, 23}});
+    });
+    compare("batch decode", [](Runner& r) { return r.decode({3, 16}, {3, 5}); });
+    // Reuse slot 0 while the request in slot 1 continues at its own position.
+    compare("slot refill", [](Runner& r) { return r.prefill_slots({{7, 12}}, 0); });
+    for (int step = 0; step < 3; ++step) {
+      compare("slots decode=" + std::to_string(step), [step](Runner& r) {
+        return r.decode_slots({10 + 7 * step, 23 + 7 * step}, {2 + step, 6 + step});
+      });
+    }
+    // Shrink the active prefix, then refill a nonzero slot and grow again.
+    compare("shrink", [](Runner& r) { return r.decode_slots({31}, {5}); });
+    compare("nonzero refill", [](Runner& r) { return r.prefill_slots({{8}}, 1); });
+    compare("grow", [](Runner& r) { return r.decode_slots({38, 15}, {6, 1}); });
+  }
+  EXPECT_FALSE(parallel.graph_enabled());
+  EXPECT_EQ(parallel.capture_count(), 0);
+  EXPECT_EQ(parallel.replay_count(), 0);
+  // A failed command returns to the caller; destruction still joins all ranks.
+  EXPECT_THROW(parallel.decode_slots({}, {}), c10::Error);
+}
 #endif
 
 int main(int argc, char *argv[]) {
