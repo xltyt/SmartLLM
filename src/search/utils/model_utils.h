@@ -16,7 +16,7 @@
 
 void load_module_from_safetensors(torch::nn::Module& module, const std::string& file_path, bool strict = true);
 
-void load_module_from_safetensors_dir(torch::nn::Module& module, const std::string& dir_path, bool strict = true);
+void load_module_from_safetensors_dir(torch::nn::Module& module, const std::string& dir_path, bool strict = true, int load_threads = 1);
 
 // Return false to skip a weight; return true to load it, optionally replacing its view.
 using WeightFilter = std::function<bool(const std::string& name, torch::Tensor& weight)>;
@@ -36,7 +36,8 @@ void load_module_from_safetensors(
 void load_module_from_safetensors_dir(
   const std::vector<WeightTarget>& targets,
   const std::string& dir_path,
-  bool strict = true
+  bool strict = true,
+  int load_threads = 1
   );
 
 struct TensorPrintOptions {

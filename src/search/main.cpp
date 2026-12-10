@@ -439,7 +439,8 @@ int main(int argc, char *argv[]) {
       FLAGS_max_batch_size,
       FLAGS_profile_dir,
       tokenizer_slots,
-      FLAGS_tp_devices
+      FLAGS_tp_devices,
+      FLAGS_load_threads
       );
 
     // Warmup

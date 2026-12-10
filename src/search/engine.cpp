@@ -137,12 +137,16 @@ Engine::Engine(
   int max_batch_size,
   const std::string& profile_dir,
   int tokenizer_slots,
-  const std::string& tp_devices
+  const std::string& tp_devices,
+  int load_threads
   ) : 
   _max_seq_len(max_seq_len) {
 
   if (max_batch_size <= 0) {
     throw std::invalid_argument("max_batch_size must be positive");
+  }
+  if (load_threads <= 0) {
+    throw std::invalid_argument("load_threads must be positive");
   }
   std::vector<int> devices;
   std::string primary_device = device;
@@ -176,6 +180,7 @@ Engine::Engine(
     max_batch_size,
     profile_dir,
     std::move(devices),
+    load_threads,
     std::move(ready)
     );
   try {
@@ -303,6 +308,7 @@ void Engine::run(
   int max_batch_size,
   const std::string& profile_dir,
   const std::vector<int>& tp_devices,
+  int load_threads,
   std::promise<void> ready
   ) {
   bool initialized = false;
@@ -332,7 +338,7 @@ void Engine::run(
     const auto dtype = torch::kHalf;
 #endif
     // Runner is destroyed on the inference thread before NPU finalization.
-    Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size, tp_devices);
+    Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size, tp_devices, load_threads);
     auto& tokenizer = *_tokenizer;
     if (decode_graph) {
       // Capture every allowed batch before ready: requests only replay these graphs.

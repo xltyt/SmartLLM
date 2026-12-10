@@ -45,7 +45,8 @@ public:
     int max_batch_size = 1,
     const std::string& profile_dir = "",
     int tokenizer_slots = 128,
-    const std::string& tp_devices = ""
+    const std::string& tp_devices = "",
+    int load_threads = 1
     );
   ~Engine();
   // Prompt preparation may throw before enqueue; accepted jobs complete via on_done.
@@ -88,6 +89,7 @@ private:
     int max_batch_size,
     const std::string& profile_dir,
     const std::vector<int>& tp_devices,
+    int load_threads,
     std::promise<void> ready
     );
 

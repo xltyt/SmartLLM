@@ -25,7 +25,8 @@ public:
     int max_seq_len = 2048,
     bool decode_graph = false,
     int max_batch_size = 1,
-    const std::vector<int>& tp_devices = {}
+    const std::vector<int>& tp_devices = {},
+    int load_threads = 1
     );
   ~Runner();
   Runner(const Runner&) = delete;
@@ -68,7 +69,8 @@ private:
     bool decode_graph,
     int max_batch_size,
     c10::intrusive_ptr<c10d::Backend> tp,
-    const WeightLoader& load_weights
+    const WeightLoader& load_weights,
+    int load_threads
     );
   void initialize(
     const std::string& model_path,
@@ -78,14 +80,16 @@ private:
     bool decode_graph,
     int max_batch_size,
     c10::intrusive_ptr<c10d::Backend> tp,
-    const WeightLoader& load_weights = {}
+    const WeightLoader& load_weights = {},
+    int load_threads = 1
     );
   void start_tp_workers(
     const std::string& model_path,
     torch::Dtype dtype,
     int max_seq_len,
     int max_batch_size,
-    const std::vector<int>& devices
+    const std::vector<int>& devices,
+    int load_threads
     );
   void stop_tp_workers();
   torch::Tensor run_tp(std::function<torch::Tensor(Runner&)> work);

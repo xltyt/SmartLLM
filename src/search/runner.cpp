@@ -17,8 +17,10 @@ Runner::Runner(
   int max_seq_len,
   bool decode_graph,
   int max_batch_size,
-  const std::vector<int>& tp_devices
+  const std::vector<int>& tp_devices,
+  int load_threads
   ) {
+  TORCH_CHECK(load_threads > 0, "load_threads must be positive");
   if (!tp_devices.empty()) {
     TORCH_CHECK(tp_devices.size() >= 2, "TP requires at least two devices");
     TORCH_CHECK(device.is_privateuseone() && device.index() == tp_devices.front(), "TP Runner device must be the first NPU in tp_devices");
@@ -27,10 +29,10 @@ Runner::Runner(
     for (int id : tp_devices) {
       TORCH_CHECK(id >= 0 && unique.insert(id).second, "TP devices must be distinct nonnegative IDs");
     }
-    start_tp_workers(model_path, dtype, max_seq_len, max_batch_size, tp_devices);
+    start_tp_workers(model_path, dtype, max_seq_len, max_batch_size, tp_devices, load_threads);
   }
   else {
-    initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, nullptr);
+    initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, nullptr, {}, load_threads);
   }
 }
 
@@ -42,9 +44,10 @@ Runner::Runner(
   bool decode_graph,
   int max_batch_size,
   c10::intrusive_ptr<c10d::Backend> tp,
-  const WeightLoader& load_weights
+  const WeightLoader& load_weights,
+  int load_threads
   ) {
-  initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, tp, load_weights);
+  initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, tp, load_weights, load_threads);
 }
 
 Runner::~Runner() {
@@ -59,7 +62,8 @@ void Runner::initialize(
   bool decode_graph,
   int max_batch_size,
   c10::intrusive_ptr<c10d::Backend> tp,
-  const WeightLoader& load_weights
+  const WeightLoader& load_weights,
+  int load_threads
   ) {
   TORCH_CHECK(max_batch_size > 0, "Runner max batch size must be positive");
 #if USE_GPU
@@ -117,7 +121,7 @@ void Runner::initialize(
     load_weights(target);
   }
   else {
-    load_module_from_safetensors_dir({target}, model_path);
+    load_module_from_safetensors_dir({target}, model_path, true, load_threads);
   }
   {
     torch::NoGradGuard no_grad;
@@ -156,7 +160,8 @@ void Runner::start_tp_workers(
   torch::Dtype dtype,
   int capacity,
   int batch,
-  const std::vector<int>& devices
+  const std::vector<int>& devices,
+  int load_threads
   ) {
 #if USE_NPU
   auto store = c10::make_intrusive<c10d::HashStore>();
@@ -166,7 +171,7 @@ void Runner::start_tp_workers(
     bool loaded = false;
   };
   auto weights = std::make_shared<SharedWeights>();
-  const WeightLoader load_weights = [this, weights, path, devices](const WeightTarget& target) {
+  const WeightLoader load_weights = [this, weights, path, devices, load_threads](const WeightTarget& target) {
     std::unique_lock<std::mutex> lock(_tp_mutex);
     if (_tp_error) {
       std::rethrow_exception(_tp_error);
@@ -175,7 +180,7 @@ void Runner::start_tp_workers(
     weights->targets.push_back(target);
     if (weights->targets.size() == devices.size()) {
       // All models exist. Read each weight once and copy it to every rank.
-      load_module_from_safetensors_dir(weights->targets, path);
+      load_module_from_safetensors_dir(weights->targets, path, true, load_threads);
       for (int id : devices) {
         torch::npu::synchronize(id);
       }
@@ -196,7 +201,7 @@ void Runner::start_tp_workers(
   _tp_pending = devices.size();
   try {
     for (size_t rank = 0; rank < devices.size(); ++rank) {
-      _tp_workers.emplace_back([this, rank, store, path, dtype, capacity, batch, devices, load_weights] {
+      _tp_workers.emplace_back([this, rank, store, path, dtype, capacity, batch, devices, load_weights, load_threads] {
         bool ready = false;
         try {
           c10_npu::NPUGuard guard(devices[rank]);
@@ -222,7 +227,8 @@ void Runner::start_tp_workers(
             false,
             batch,
             group,
-            load_weights
+            load_weights,
+            load_threads
             );
           torch::npu::synchronize(devices[rank]);
           LOG(INFO) << "TP worker ready: rank=" << rank << " device=" << devices[rank] << " thread=" << std::this_thread::get_id();

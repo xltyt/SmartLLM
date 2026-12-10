@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.12.07 06:46:00
+ * Last modified: 2026.12.10 11:27:29
  *
 \****************************************************/
 
@@ -13,6 +13,12 @@
 #include <string_utils.h>
 #include <c10/core/DeviceGuard.h>
 #include <set>
+#include <algorithm>
+#include <deque>
+#include <future>
+#include <memory>
+
+using SafetensorsData = std::unique_ptr<safetensors::safetensors_t>;
 
 static torch::ScalarType convert_dtype(safetensors::dtype dtype) {
   switch (dtype) {
@@ -34,27 +40,31 @@ void load_module_from_safetensors(torch::nn::Module& module, const std::string& 
   load_module_from_safetensors({{module}}, file_path, strict);
 }
 
-void load_module_from_safetensors_dir(torch::nn::Module& module, const std::string& dir_path, bool strict /*= true*/) {
-  load_module_from_safetensors_dir({{module}}, dir_path, strict);
+void load_module_from_safetensors_dir(torch::nn::Module& module, const std::string& dir_path, bool strict /*= true*/, int load_threads /*= 1*/) {
+  load_module_from_safetensors_dir({{module}}, dir_path, strict, load_threads);
 }
 
-void load_module_from_safetensors(
-  const std::vector<WeightTarget>& targets,
-  const std::string& file_path,
-  bool strict /*= true*/
-  ) {
+static SafetensorsData read_safetensors(const std::string& file_path) {
   LOG(INFO) << "Loading[" << file_path << "]...";
   // Parse
   std::string warn;
   std::string err;
-  safetensors::safetensors_t st;
+  auto data = std::make_unique<safetensors::safetensors_t>();
+  auto& st = *data;
   if (!safetensors::load_from_file(file_path, &st, &warn, &err)) {
     throw std::runtime_error("Failed to parse safetensors[" + err + "]");
   }
   if (!safetensors::validate_data_offsets(st, err)) {
     throw std::runtime_error("Invalid data_offsets[" + err + "]");
   }
+  return data;
+}
 
+static void load_module_from_weights(
+  const std::vector<WeightTarget>& targets,
+  const safetensors::safetensors_t& st,
+  bool strict
+  ) {
   // Build Name => Tensor
   const uint8_t* data = st.mmaped ? st.databuffer_addr : st.storage.data();
   std::unordered_map<std::string, torch::Tensor> weight_map;
@@ -120,11 +130,22 @@ void load_module_from_safetensors(
   }
 }
 
+void load_module_from_safetensors(
+  const std::vector<WeightTarget>& targets,
+  const std::string& file_path,
+  bool strict /*= true*/
+  ) {
+  auto data = read_safetensors(file_path);
+  load_module_from_weights(targets, *data, strict);
+}
+
 void load_module_from_safetensors_dir(
   const std::vector<WeightTarget>& targets,
   const std::string& dir_path,
-  bool strict /*= true*/
+  bool strict /*= true*/,
+  int load_threads /*= 1*/
   ) {
+  TORCH_CHECK(load_threads > 0, "load_threads must be positive");
   LOG(INFO) << "Loading[" << dir_path << "]...";
   const std::string& index_path = dir_path + "/model.safetensors.index.json";
   if (!mycommon::file_exist(index_path)) {
@@ -136,8 +157,34 @@ void load_module_from_safetensors_dir(
   for (auto& [name, file] : config["weight_map"].items()) {
     files.insert(file.get<std::string>());
   }
-  for (auto& f : files) {
-    load_module_from_safetensors(targets, dir_path + "/" + f, false);
+  const size_t concurrency = std::min(files.size(), static_cast<size_t>(load_threads));
+  LOG(INFO) << "Loading shards: count=" << files.size() << ", threads=" << concurrency;
+  if (load_threads == 1 || files.size() < 2) {
+    for (const auto& file : files) {
+      load_module_from_safetensors(targets, dir_path + "/" + file, false);
+    }
+    return;
+  }
+
+  // Only reads run in background threads. Keep all module/NPU writes on the
+  // calling thread, in the original file order.
+  const std::vector<std::string> paths(files.begin(), files.end());
+  // These futures also join outstanding readers when loading throws.
+  std::deque<std::future<SafetensorsData>> pending;
+  size_t next_file = 0;
+  for (size_t i = 0; i < concurrency; ++i) {
+    pending.push_back(std::async(std::launch::async, read_safetensors, dir_path + "/" + paths[next_file++]));
+  }
+  for (size_t i = 0; i < paths.size(); ++i) {
+    auto data = pending.front().get();
+    pending.pop_front();
+    load_module_from_weights(targets, *data, false);
+    // Release this shard before refilling the window: at most load_threads
+    // shards can be read or retained, including the shard being copied.
+    data.reset();
+    if (next_file < paths.size()) {
+      pending.push_back(std::async(std::launch::async, read_safetensors, dir_path + "/" + paths[next_file++]));
+    }
   }
 }
 
