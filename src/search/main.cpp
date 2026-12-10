@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2025 All Rights Reserved
- * Last modified: 2026.12.02 00:29:59
+ * Last modified: 2026.12.10 09:15:48
  *
 \****************************************************/
 
@@ -21,6 +21,7 @@
 #include <ctime>
 #include <csignal>
 #include <memory>
+#include <future>
 
 #define APP_VERSION "0.1"
 
@@ -440,6 +441,24 @@ int main(int argc, char *argv[]) {
       tokenizer_slots,
       FLAGS_tp_devices
       );
+
+    // Warmup
+    Engine::Request warmup_request;
+    warmup_request.prompt = "世界最高峰是哪里";
+    warmup_request.max_tokens = 512;
+    auto warmup_done = std::make_shared<std::promise<void>>();
+    auto warmup_future = warmup_done->get_future();
+    LOG(INFO) << "Warmup started: prompt[" << warmup_request.prompt << "]";
+    engine->generate(warmup_request,
+      [warmup_done](const Engine::Result& result, std::exception_ptr error) {
+        if (error) {
+          warmup_done->set_exception(error);
+          return;
+        }
+        LOG(INFO) << "Warmup finished: prompt_tokens=" << result.prompt_tokens << ", completion_tokens=" << result.completion_tokens;
+        warmup_done->set_value();
+      });
+    warmup_future.get();
   }
   catch (const std::exception& error) {
     LOG(ERROR) << "Engine startup failed: " << error.what();

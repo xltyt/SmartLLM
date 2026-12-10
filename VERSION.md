@@ -51,3 +51,4 @@
 | 2026-12-09 | attention支持tp 0.3(仅基础组件,多线程模式,mlp+attention+kv cache) |
 | 2026-12-09 | tp服务0.1(不支持graph和profile) |
 | 2026-12-10 | tp服务0.2(支持profile(含hccl)) |
+| 2026-12-10 | tp服务0.3(加载模型时仅加载一次,预热) |

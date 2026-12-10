@@ -41,9 +41,10 @@ Runner::Runner(
   int max_seq_len,
   bool decode_graph,
   int max_batch_size,
-  c10::intrusive_ptr<c10d::Backend> tp
+  c10::intrusive_ptr<c10d::Backend> tp,
+  const WeightLoader& load_weights
   ) {
-  initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, tp);
+  initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, tp, load_weights);
 }
 
 Runner::~Runner() {
@@ -57,7 +58,8 @@ void Runner::initialize(
   int max_seq_len,
   bool decode_graph,
   int max_batch_size,
-  c10::intrusive_ptr<c10d::Backend> tp
+  c10::intrusive_ptr<c10d::Backend> tp,
+  const WeightLoader& load_weights
   ) {
   TORCH_CHECK(max_batch_size > 0, "Runner max batch size must be positive");
 #if USE_GPU
@@ -102,19 +104,20 @@ void Runner::initialize(
     tp,
     tp
     );
+  WeightFilter weight_filter;
   if (tp_size > 1) {
     auto attention_filter = Qwen3Attention::weight_filter(tp->getRank(), tp_size);
     auto mlp_filter = Qwen3ForCausalLM::weight_filter(tp->getRank(), tp_size);
-    load_module_from_safetensors_dir(std::vector<WeightTarget>{{
-      *_model,
-      [attention_filter, mlp_filter](const std::string& name, torch::Tensor& weight) {
-        return attention_filter(name, weight) && 
-               mlp_filter(name, weight);
-      }
-    }}, model_path);
+    weight_filter = [attention_filter, mlp_filter](const std::string& name, torch::Tensor& weight) {
+      return attention_filter(name, weight) && mlp_filter(name, weight);
+    };
+  }
+  const WeightTarget target{*_model, weight_filter};
+  if (load_weights) {
+    load_weights(target);
   }
   else {
-    load_module_from_safetensors_dir(*_model, model_path);
+    load_module_from_safetensors_dir({target}, model_path);
   }
   {
     torch::NoGradGuard no_grad;
@@ -158,10 +161,42 @@ void Runner::start_tp_workers(
 #if USE_NPU
   auto store = c10::make_intrusive<c10d::HashStore>();
   store->setTimeout(std::chrono::seconds(120));
+  struct SharedWeights {
+    std::vector<WeightTarget> targets;
+    bool loaded = false;
+  };
+  auto weights = std::make_shared<SharedWeights>();
+  const WeightLoader load_weights = [this, weights, path, devices](const WeightTarget& target) {
+    std::unique_lock<std::mutex> lock(_tp_mutex);
+    if (_tp_error) {
+      std::rethrow_exception(_tp_error);
+    }
+    TORCH_CHECK(!_tp_stopping, "TP weight loading interrupted");
+    weights->targets.push_back(target);
+    if (weights->targets.size() == devices.size()) {
+      // All models exist. Read each weight once and copy it to every rank.
+      load_module_from_safetensors_dir(weights->targets, path);
+      for (int id : devices) {
+        torch::npu::synchronize(id);
+      }
+      weights->targets.clear();
+      weights->loaded = true;
+      _tp_condition.notify_all();
+    }
+    else {
+      _tp_condition.wait(lock, [&] {
+        return weights->loaded || _tp_error || _tp_stopping;
+      });
+      if (_tp_error) {
+        std::rethrow_exception(_tp_error);
+      }
+      TORCH_CHECK(!_tp_stopping, "TP weight loading interrupted");
+    }
+  };
   _tp_pending = devices.size();
   try {
     for (size_t rank = 0; rank < devices.size(); ++rank) {
-      _tp_workers.emplace_back([this, rank, store, path, dtype, capacity, batch, devices] {
+      _tp_workers.emplace_back([this, rank, store, path, dtype, capacity, batch, devices, load_weights] {
         bool ready = false;
         try {
           c10_npu::NPUGuard guard(devices[rank]);
@@ -186,7 +221,8 @@ void Runner::start_tp_workers(
             capacity,
             false,
             batch,
-            group
+            group,
+            load_weights
             );
           torch::npu::synchronize(devices[rank]);
           LOG(INFO) << "TP worker ready: rank=" << rank << " device=" << devices[rank] << " thread=" << std::this_thread::get_id();

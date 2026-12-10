@@ -58,7 +58,8 @@ public:
   int64_t replay_count() const;
 
 private:
-  // A rank owns its model/KV and executes only on its persistent worker thread.
+  using WeightLoader = std::function<void(const WeightTarget&)>;
+  // Each rank creates its model/KV and runs inference on its persistent thread.
   Runner(
     const std::string& model_path,
     torch::Device device,
@@ -66,7 +67,8 @@ private:
     int max_seq_len,
     bool decode_graph,
     int max_batch_size,
-    c10::intrusive_ptr<c10d::Backend> tp
+    c10::intrusive_ptr<c10d::Backend> tp,
+    const WeightLoader& load_weights
     );
   void initialize(
     const std::string& model_path,
@@ -75,7 +77,8 @@ private:
     int max_seq_len,
     bool decode_graph,
     int max_batch_size,
-    c10::intrusive_ptr<c10d::Backend> tp
+    c10::intrusive_ptr<c10d::Backend> tp,
+    const WeightLoader& load_weights = {}
     );
   void start_tp_workers(
     const std::string& model_path,
