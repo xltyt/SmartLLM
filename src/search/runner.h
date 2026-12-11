@@ -89,7 +89,8 @@ private:
     int max_seq_len,
     int max_batch_size,
     const std::vector<int>& devices,
-    int load_threads
+    int load_threads,
+    bool decode_graph
     );
   void stop_tp_workers();
   torch::Tensor run_tp(std::function<torch::Tensor(Runner&)> work);
@@ -108,6 +109,10 @@ private:
   std::mutex _tp_mutex;
   std::condition_variable _tp_condition;
   std::vector<std::thread> _tp_workers;
+  bool _tp_graph_enabled = false;
+  // Rank 0 reports logical captures/replays; other ranks run the same commands.
+  int64_t _tp_captures = 0;
+  int64_t _tp_replays = 0;
   std::function<torch::Tensor(Runner&)> _tp_task;
   torch::Tensor _tp_result;
   std::exception_ptr _tp_error;

@@ -24,12 +24,11 @@ Runner::Runner(
   if (!tp_devices.empty()) {
     TORCH_CHECK(tp_devices.size() >= 2, "TP requires at least two devices");
     TORCH_CHECK(device.is_privateuseone() && device.index() == tp_devices.front(), "TP Runner device must be the first NPU in tp_devices");
-    TORCH_CHECK(!decode_graph, "Threaded TP currently requires decode_graph=false");
     std::set<int> unique;
     for (int id : tp_devices) {
       TORCH_CHECK(id >= 0 && unique.insert(id).second, "TP devices must be distinct nonnegative IDs");
     }
-    start_tp_workers(model_path, dtype, max_seq_len, max_batch_size, tp_devices, load_threads);
+    start_tp_workers(model_path, dtype, max_seq_len, max_batch_size, tp_devices, load_threads, decode_graph);
   }
   else {
     initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, nullptr, {}, load_threads);
@@ -161,9 +160,11 @@ void Runner::start_tp_workers(
   int capacity,
   int batch,
   const std::vector<int>& devices,
-  int load_threads
+  int load_threads,
+  bool decode_graph
   ) {
 #if USE_NPU
+  _tp_graph_enabled = decode_graph;
   auto store = c10::make_intrusive<c10d::HashStore>();
   store->setTimeout(std::chrono::seconds(120));
   struct SharedWeights {
@@ -201,7 +202,7 @@ void Runner::start_tp_workers(
   _tp_pending = devices.size();
   try {
     for (size_t rank = 0; rank < devices.size(); ++rank) {
-      _tp_workers.emplace_back([this, rank, store, path, dtype, capacity, batch, devices, load_weights, load_threads] {
+      _tp_workers.emplace_back([this, rank, store, path, dtype, capacity, batch, devices, load_weights, load_threads, decode_graph] {
         bool ready = false;
         try {
           c10_npu::NPUGuard guard(devices[rank]);
@@ -224,7 +225,7 @@ void Runner::start_tp_workers(
             torch::Device("npu:" + std::to_string(devices[rank])),
             dtype,
             capacity,
-            false,
+            decode_graph,
             batch,
             group,
             load_weights,
@@ -263,6 +264,8 @@ void Runner::start_tp_workers(
             }
             if (rank == 0) {
               _tp_result = std::move(output);
+              _tp_captures = runner.capture_count();
+              _tp_replays = runner.replay_count();
             }
             --_tp_pending;
             _tp_condition.notify_all();
@@ -476,10 +479,13 @@ void Runner::reset() {
 }
   
 bool Runner::graph_enabled() const {
-  return !_decode_graphs.empty();
+  return _tp_graph_enabled || !_decode_graphs.empty();
 }
 
 int64_t Runner::capture_count() const {
+  if (!_tp_workers.empty()) {
+    return _tp_captures;
+  }
   int64_t count = 0;
   for (const auto& graph : _decode_graphs) {
     count += graph->capture_count();
@@ -488,6 +494,9 @@ int64_t Runner::capture_count() const {
 }
 
 int64_t Runner::replay_count() const {
+  if (!_tp_workers.empty()) {
+    return _tp_replays;
+  }
   int64_t count = 0;
   for (const auto& graph : _decode_graphs) {
     count += graph->replay_count();

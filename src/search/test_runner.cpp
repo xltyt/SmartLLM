@@ -599,7 +599,6 @@ TEST(RunnerTensorParallel, SlotsAndLifecycle) {
   const auto dtype = FLAGS_dtype == "fp32" ? torch::kFloat32 : torch::kBFloat16;
   const double rtol = FLAGS_dtype == "fp32" ? 1e-4 : 0.03;
   const double atol = FLAGS_dtype == "fp32" ? 1e-4 : 0.15;
-  EXPECT_THROW(Runner(path, device, dtype, 16, true, 2, devices), c10::Error);
   EXPECT_THROW(Runner(path, device, dtype, 16, false, 2, std::vector<int>{first, first}), c10::Error);
   // Every worker must join after initialization fails, before the next startup.
   EXPECT_THROW(Runner(path + "/missing", device, dtype, 16, false, 2, devices), c10::Error);

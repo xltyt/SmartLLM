@@ -152,9 +152,6 @@ Engine::Engine(
   std::string primary_device = device;
   if (!tp_devices.empty()) {
 #if USE_NPU
-    if (decode_graph) {
-      throw std::invalid_argument("Threaded TP requires decode_graph=false");
-    }
     std::set<int> ids;
     mycommon::str_split_int(tp_devices, ",", ids);
     if (ids.size() < 2 || *ids.begin() < 0) {
