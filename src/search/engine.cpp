@@ -335,7 +335,7 @@ void Engine::run(
     const auto dtype = torch::kHalf;
 #endif
     // Runner is destroyed on the inference thread before NPU finalization.
-    Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size, tp_devices, load_threads);
+    Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size, tp_devices, load_threads, /*return_token_ids=*/true);
     auto& tokenizer = *_tokenizer;
     if (decode_graph) {
       // Capture every allowed batch before ready: requests only replay these graphs.
@@ -600,8 +600,8 @@ void Engine::generate(
           for (size_t i = first; i < end; ++i) {
             inputs.push_back(std::move(prefill_jobs[i]->prompt_ids));
           }
-          auto logits = runner.prefill_slots(inputs, prefill_jobs[first]->slot_id);
-          auto sampled = torch::argmax(logits, -1).to(torch::kCPU).contiguous().view({-1});
+          auto tokens = runner.prefill_slots(inputs, prefill_jobs[first]->slot_id);
+          auto sampled = tokens.to(torch::kCPU).contiguous().view({-1});
           const auto* ids = sampled.data_ptr<int64_t>();
           for (size_t i = first; i < end; ++i) {
             const auto& job = prefill_jobs[i];
@@ -639,8 +639,8 @@ void Engine::generate(
         tokens[job->slot_id] = job->token;
         positions[job->slot_id] = job->position;
       }
-      auto logits = runner.decode_slots(tokens, positions);
-      auto sampled = torch::argmax(logits, -1).to(torch::kCPU).contiguous().view({-1});
+      auto token_ids = runner.decode_slots(tokens, positions);
+      auto sampled = token_ids.to(torch::kCPU).contiguous().view({-1});
       const auto* ids = sampled.data_ptr<int64_t>();
       for (auto it = _decode.begin(); it != _decode.end();) {
         if (process_token(*it, ids[(*it)->slot_id])) {

@@ -224,6 +224,54 @@ TEST_F(GraphBatchTest, GraphMatchesStaticDecodeAcrossIndependentPositions) {
   EXPECT_EQ(graph.capture_count(), 1);
   EXPECT_EQ(graph.replay_count(), 54);
 }
+
+TEST_F(GraphBatchTest, TokenOutputsMatchArgmaxAndSurviveReplay) {
+  if (!FLAGS_decode_graph) {
+    GTEST_SKIP() << "Enable --decode_graph to validate token output";
+  }
+  torch::NoGradGuard no_grad;
+  const std::vector<std::vector<int64_t>> prompts{{1}, {2, 6, 11, 15, 23}};
+  auto options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+  std::vector<torch::Tensor> expected;
+  (void)batch->forward(prompts);
+  for (int step = 0; step < 27; ++step) {
+    auto ids = torch::tensor({(step * 7 + 3) % 64, (step * 7 + 16) % 64}, options).view({2, 1});
+    auto positions = torch::tensor({1 + step, 5 + step}, options);
+    expected.push_back(torch::argmax(batch->forward_static_decode(ids, DecodeContext{positions, 32}), -1).cpu());
+  }
+  DecodeGraph graph(*batch, 32, 2, DecodeGraph::Output::TokenIds);
+  std::vector<torch::Tensor> retained;
+  for (int run = 0; run < 2; ++run) {
+    if (run == 1) {
+      batch_cache->reset();
+    }
+    (void)batch->forward(prompts);
+    for (int step = 0; step < 27; ++step) {
+      auto actual = graph.forward(std::vector<int64_t>{(step * 7 + 3) % 64, (step * 7 + 16) % 64},
+                                  std::vector<int64_t>{1 + step, 5 + step});
+      ASSERT_EQ(actual.scalar_type(), torch::kInt64);
+      ASSERT_EQ(actual.numel(), 2);
+      ASSERT_EQ(actual.dim(), 2);
+      ASSERT_EQ(actual.size(1), 1);
+      EXPECT_TRUE(torch::equal(actual.cpu(), expected[step])) << "run=" << run << " step=" << step;
+      if (run == 0) {
+        retained.push_back(actual);
+      }
+    }
+  }
+  for (size_t step = 0; step < retained.size(); ++step) {
+    EXPECT_TRUE(torch::equal(retained[step].cpu(), expected[step]));
+  }
+  EXPECT_EQ(graph.capture_count(), 1);
+  EXPECT_EQ(graph.replay_count(), 54);
+  DecodeGraph discard(*batch, 32, 2, DecodeGraph::Output::Discard);
+  (void)batch->forward(prompts);
+  EXPECT_FALSE(discard.forward(std::vector<int64_t>{3, 16}, std::vector<int64_t>{1, 5}).defined());
+  EXPECT_FALSE(discard.forward(std::vector<int64_t>{10, 23}, std::vector<int64_t>{2, 6}).defined());
+  EXPECT_EQ(discard.capture_count(), 1);
+  EXPECT_EQ(discard.replay_count(), 2);
+}
+
 #endif
 #endif
 

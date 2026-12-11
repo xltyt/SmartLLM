@@ -13,11 +13,12 @@ bool DecodeGraph::supported() {
 #endif
 }
 
-DecodeGraph::DecodeGraph(Qwen3ForCausalLM& model, int64_t context_len, int64_t batch_size) :
+DecodeGraph::DecodeGraph(Qwen3ForCausalLM& model, int64_t context_len, int64_t batch_size, Output output) :
   _model(model),
   _device(model.model->embed_tokens->weight.device()),
   _context_len(context_len),
-  _batch_size(batch_size) {
+  _batch_size(batch_size),
+  _output_mode(output) {
 
   TORCH_CHECK(supported(), "Decode graph requires an NPU build");
   TORCH_CHECK(_device.is_privateuseone(), "Decode graph requires an NPU model");
@@ -40,6 +41,13 @@ DecodeGraph::~DecodeGraph() {
     TORCH_WARN("Decode graph teardown synchronization failed: ", error.what());
   }
 #endif
+}
+
+torch::Tensor DecodeGraph::select_output(torch::Tensor logits) const {
+  if (_output_mode == Output::Discard) {
+    return {};
+  }
+  return _output_mode == Output::TokenIds ? torch::argmax(logits, -1) : logits;
 }
 
 #if USE_NPU
@@ -82,16 +90,16 @@ void DecodeGraph::capture(
   // Repeatedly overwrite the same current KV slot, never advance the cache.
   // Lazy initialization/compilation must finish before capture begins.
   for (int i = 0; i < 3; ++i) {
-    (void)_model.forward_static_decode(_token, context);
+    (void)select_output(_model.forward_static_decode(_token, context));
   }
   _capture_stream->synchronize();
   bool begun = false;
   bool ending = false;
   try {
-    LOG(INFO) << "DecodeGraph Capture[" << _batch_size << "]";
+    LOG(INFO) << "DecodeGraph Capture[" << _batch_size << "] Output[" << (_output_mode == Output::Logits ? "logits" : (_output_mode == Output::TokenIds ? "token_ids" : "discard")) << "]";
     _graph->capture_begin();
     begun = true;
-    _output = _model.forward_static_decode(_token, context);
+    _output = select_output(_model.forward_static_decode(_token, context));
     ending = true;
     _graph->capture_end();
     begun = false;
@@ -146,8 +154,8 @@ torch::Tensor DecodeGraph::forward(
     }
     _graph->replay();
     ++_replays;
-    // Preserve logits retained by the caller across subsequent replays.
-    return _output.clone();
+    // Preserve returned values across subsequent replays; service clones only IDs.
+    return _output.defined() ? _output.clone() : torch::Tensor();
   }
   catch (...) {
     _capture_failed = true;

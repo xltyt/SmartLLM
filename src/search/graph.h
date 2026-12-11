@@ -1,5 +1,5 @@
-#ifndef SMARTLLM_GRAPH_H
-#define SMARTLLM_GRAPH_H
+#ifndef _GRAPH_H
+#define _GRAPH_H
 
 #define C10_USE_GLOG
 #include <torch/torch.h>
@@ -17,11 +17,21 @@ class Qwen3ForCausalLM;
 // One fixed batch size and context length, serialized calls. Prefill remains eager.
 // Prepare weights/RoPE before first forward. Model/cache must outlive this object;
 // do not reload/move weights or reallocate cache until this object is destroyed.
-// Returned logits are independent of later replays. Same-stream cache reset is safe.
+// Returned logits/token IDs are independent of later replays. Same-stream cache reset is safe.
 class DecodeGraph {
 public:
+  enum Output {
+    Logits,
+    TokenIds,
+    Discard
+  };
   static bool supported();
-  DecodeGraph(Qwen3ForCausalLM& model, int64_t context_len, int64_t batch_size = 1);
+  DecodeGraph(
+    Qwen3ForCausalLM& model,
+    int64_t context_len,
+    int64_t batch_size = 1,
+    Output output = Output::Logits
+    );
   ~DecodeGraph();
   DecodeGraph(const DecodeGraph&) = delete;
   DecodeGraph& operator=(const DecodeGraph&) = delete;
@@ -39,6 +49,8 @@ private:
   torch::Device _device;
   int64_t _context_len;
   int64_t _batch_size;
+  Output _output_mode;
+  torch::Tensor select_output(torch::Tensor logits) const;
   int64_t _captures = 0;
   int64_t _replays = 0;
   bool _capture_failed = false;

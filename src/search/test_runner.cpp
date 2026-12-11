@@ -636,6 +636,60 @@ TEST(RunnerTensorParallel, SlotsAndLifecycle) {
   // A failed command returns to the caller; destruction still joins all ranks.
   EXPECT_THROW(parallel.decode_slots({}, {}), c10::Error);
 }
+
+TEST(RunnerTensorParallel, TokenOutputsMatchLogitsAcrossSlots) {
+  torch::NoGradGuard no_grad;
+  const auto device = prepare_test_npu();
+  std::vector<std::vector<int>> placements{{}};
+  if (!FLAGS_tp_devices.empty()) {
+    std::istringstream input(FLAGS_tp_devices);
+    int first, second;
+    char comma;
+    ASSERT_TRUE(input >> first >> comma >> second);
+    ASSERT_EQ(comma, ',');
+    ASSERT_TRUE((input >> std::ws).eof());
+    ASSERT_EQ(device.index(), first);
+    placements.push_back({first, second});
+  }
+  for (const auto& devices : placements) {
+    std::vector<torch::Tensor> expected;
+    for (bool sample : {false, true}) {
+      Runner runner(FLAGS_tp_model_path, device, torch::kBFloat16, 32,
+                    FLAGS_decode_graph, 4, devices, 2, sample);
+      size_t index = 0;
+      auto check = [&](torch::Tensor output) {
+        auto ids = sample ? output : torch::argmax(output, -1);
+        auto cpu = ids.cpu().clone();
+        ASSERT_EQ(cpu.scalar_type(), torch::kInt64);
+        ASSERT_EQ(cpu.dim(), 2);
+        ASSERT_EQ(cpu.size(1), 1);
+        if (!sample) {
+          expected.push_back(cpu);
+        }
+        else {
+          ASSERT_LT(index, expected.size());
+          EXPECT_TRUE(torch::equal(cpu, expected[index])) << "step=" << index << " tp=" << devices.size();
+        }
+        ++index;
+      };
+      for (int run = 0; run < 2; ++run) {
+        runner.reset();
+        check(runner.prefill({1, 4, 9}));
+        check(runner.decode(3, 3));
+        check(runner.prefill_slots({{2, 6, 11, 15, 23}}, 3));
+        check(runner.decode_slots({10, 0, 0, 16}, {4, 0, 0, 5}));
+        check(runner.prefill_slots({{7, 12}}, 0));
+        check(runner.decode_slots({17, 0, 0, 23}, {2, 0, 0, 6}));
+        check(runner.decode_slots({24}, {3}));
+        check(runner.prefill(std::vector<std::vector<int64_t>>{{1}, {2, 6, 11}}));
+        check(runner.decode({31, 30}, {1, 3}));
+      }
+      EXPECT_EQ(index, expected.size());
+      EXPECT_EQ(runner.graph_enabled(), FLAGS_decode_graph);
+    }
+  }
+}
+
 #endif
 
 int main(int argc, char *argv[]) {

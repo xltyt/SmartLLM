@@ -1,5 +1,5 @@
-#ifndef SMARTLLM_ENGINE_H
-#define SMARTLLM_ENGINE_H
+#ifndef _ENGINE_H
+#define _ENGINE_H
 
 #include <condition_variable>
 #include <deque>

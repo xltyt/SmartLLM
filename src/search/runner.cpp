@@ -18,7 +18,8 @@ Runner::Runner(
   bool decode_graph,
   int max_batch_size,
   const std::vector<int>& tp_devices,
-  int load_threads
+  int load_threads,
+  bool return_token_ids
   ) {
   TORCH_CHECK(load_threads > 0, "load_threads must be positive");
   if (!tp_devices.empty()) {
@@ -28,10 +29,10 @@ Runner::Runner(
     for (int id : tp_devices) {
       TORCH_CHECK(id >= 0 && unique.insert(id).second, "TP devices must be distinct nonnegative IDs");
     }
-    start_tp_workers(model_path, dtype, max_seq_len, max_batch_size, tp_devices, load_threads, decode_graph);
+    start_tp_workers(model_path, dtype, max_seq_len, max_batch_size, tp_devices, load_threads, decode_graph, return_token_ids);
   }
   else {
-    initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, nullptr, {}, load_threads);
+    initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, nullptr, {}, load_threads, return_token_ids);
   }
 }
 
@@ -44,9 +45,10 @@ Runner::Runner(
   int max_batch_size,
   c10::intrusive_ptr<c10d::Backend> tp,
   const WeightLoader& load_weights,
-  int load_threads
+  int load_threads,
+  bool return_token_ids
   ) {
-  initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, tp, load_weights, load_threads);
+  initialize(model_path, device, dtype, max_seq_len, decode_graph, max_batch_size, tp, load_weights, load_threads, return_token_ids);
 }
 
 Runner::~Runner() {
@@ -62,12 +64,15 @@ void Runner::initialize(
   int max_batch_size,
   c10::intrusive_ptr<c10d::Backend> tp,
   const WeightLoader& load_weights,
-  int load_threads
+  int load_threads,
+  bool return_token_ids
   ) {
   TORCH_CHECK(max_batch_size > 0, "Runner max batch size must be positive");
 #if USE_GPU
   TORCH_CHECK(max_batch_size == 1, "Batched static decode currently supports CPU and NPU only");
 #endif
+  _return_token_ids = return_token_ids;
+  _return_output = !return_token_ids || !tp || tp->getRank() == 0;
   _max_batch_size = max_batch_size;
   TORCH_CHECK(max_seq_len > 0, "Runner max sequence length must be positive");
   TORCH_CHECK(!decode_graph || (DecodeGraph::supported() && device.is_privateuseone()),
@@ -146,14 +151,15 @@ void Runner::initialize(
       _decode_graphs[batch_size - 1] = std::make_unique<DecodeGraph>(
         *_model,
         _max_seq_len,
-        batch_size
+        batch_size,
+        !_return_token_ids ? DecodeGraph::Output::Logits : (_return_output ? DecodeGraph::Output::TokenIds : DecodeGraph::Output::Discard)
         );
     }
   }
 }
 
 // One synchronous command at a time, issued by Engine's inference thread.
-// All ranks see the same inputs and collective order; only rank 0 returns logits.
+// All ranks see the same inputs and collective order; only rank 0 returns output.
 void Runner::start_tp_workers(
   const std::string& path,
   torch::Dtype dtype,
@@ -161,7 +167,8 @@ void Runner::start_tp_workers(
   int batch,
   const std::vector<int>& devices,
   int load_threads,
-  bool decode_graph
+  bool decode_graph,
+  bool return_token_ids
   ) {
 #if USE_NPU
   _tp_graph_enabled = decode_graph;
@@ -202,7 +209,7 @@ void Runner::start_tp_workers(
   _tp_pending = devices.size();
   try {
     for (size_t rank = 0; rank < devices.size(); ++rank) {
-      _tp_workers.emplace_back([this, rank, store, path, dtype, capacity, batch, devices, load_weights, load_threads, decode_graph] {
+      _tp_workers.emplace_back([this, rank, store, path, dtype, capacity, batch, devices, load_weights, load_threads, decode_graph, return_token_ids] {
         bool ready = false;
         try {
           c10_npu::NPUGuard guard(devices[rank]);
@@ -229,7 +236,8 @@ void Runner::start_tp_workers(
             batch,
             group,
             load_weights,
-            load_threads
+            load_threads,
+            return_token_ids
             );
           torch::npu::synchronize(devices[rank]);
           LOG(INFO) << "TP worker ready: rank=" << rank << " device=" << devices[rank] << " thread=" << std::this_thread::get_id();
@@ -329,6 +337,13 @@ torch::Tensor Runner::run_tp(std::function<torch::Tensor(Runner&)> work) {
   return _tp_result;
 }
 
+torch::Tensor Runner::select_output(torch::Tensor logits) const {
+  if (!_return_output) {
+    return {};
+  }
+  return _return_token_ids ? torch::argmax(logits, -1) : logits;
+}
+
 torch::Tensor Runner::prefill(const std::vector<int64_t>& input_ids) {
   if (!_tp_workers.empty()) {
     return run_tp([&](Runner& runner) {
@@ -342,7 +357,7 @@ torch::Tensor Runner::prefill(const std::vector<int64_t>& input_ids) {
   }
   _batch_size = 1;
   _kv_cache->set_batch_size(_batch_size);
-  return _model->forward(input_ids, 1, 0);
+  return select_output(_model->forward(input_ids, 1, 0));
 }
 
 torch::Tensor Runner::decode(int64_t token_id, int64_t position) {
@@ -358,12 +373,12 @@ torch::Tensor Runner::decode(int64_t token_id, int64_t position) {
     return _decode_graphs[0]->forward(token_id, position);
   }
 #if USE_GPU
-  return _model->forward({token_id}, 1, position);
+  return select_output(_model->forward({token_id}, 1, position));
 #else
   _decode_token.fill_(token_id);
   _decode_position.fill_(position);
   DecodeContext context{_decode_position, _max_seq_len};
-  return _model->forward_static_decode(_decode_token, context);
+  return select_output(_model->forward_static_decode(_decode_token, context));
 #endif
 }
 
@@ -387,7 +402,7 @@ torch::Tensor Runner::prefill(const std::vector<std::vector<int64_t>>& input_ids
   }
   _batch_size = input_ids.size();
   _kv_cache->set_batch_size(_batch_size);
-  return _model->forward(input_ids, 1, 0);
+  return select_output(_model->forward(input_ids, 1, 0));
 }
 
 torch::Tensor Runner::decode(
@@ -415,7 +430,7 @@ torch::Tensor Runner::decode(
   auto ids = torch::tensor(token_ids, options).view({static_cast<int64_t>(token_ids.size()), 1})
     .to(_decode_token.device());
   auto pos = torch::tensor(positions, options).to(_decode_position.device());
-  return _model->forward_static_decode(ids, DecodeContext{pos, _max_seq_len});
+  return select_output(_model->forward_static_decode(ids, DecodeContext{pos, _max_seq_len}));
 }
 
 
@@ -443,7 +458,7 @@ torch::Tensor Runner::prefill_slots(
   try {
     auto logits = _model->forward(input_ids, 1, 0);
     _kv_cache->set_batch_size(_batch_size);
-    return logits;
+    return select_output(logits);
   }
   catch (...) {
     _kv_cache->set_batch_size(_batch_size);

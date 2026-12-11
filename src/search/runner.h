@@ -1,5 +1,5 @@
-#ifndef SMARTLLM_RUNNER_H
-#define SMARTLLM_RUNNER_H
+#ifndef _RUNNER_H
+#define _RUNNER_H
 
 #include <memory>
 #include <initializer_list>
@@ -15,7 +15,8 @@
 
 // Fixed KV slots, serialized calls on one execution stream. The caller initializes
 // the device runtime before construction and finalizes it after destruction.
-// Sampling and the generation loop remain with the caller.
+// Default calls return logits. Token mode performs greedy sampling on device;
+// graph decode includes argmax in capture. The generation loop stays with Engine.
 class Runner {
 public:
   Runner(
@@ -26,16 +27,18 @@ public:
     bool decode_graph = false,
     int max_batch_size = 1,
     const std::vector<int>& tp_devices = {},
-    int load_threads = 1
+    int load_threads = 1,
+    bool return_token_ids = false
     );
   ~Runner();
   Runner(const Runner&) = delete;
   Runner& operator=(const Runner&) = delete;
 
-  // Start a prompt at position zero, returning only the last token's logits.
+  // Outputs: logits [B,1,V] by default, or int64 token IDs [B,1] in token mode.
+  // Start a prompt at position zero, keeping only the last token's output.
   torch::Tensor prefill(const std::vector<int64_t>& input_ids);
   torch::Tensor decode(int64_t token_id, int64_t position);
-  // Rows may have different prompt lengths; logits have shape [B,1,vocab].
+  // Rows may have different prompt lengths.
   torch::Tensor prefill(const std::vector<std::vector<int64_t>>& input_ids);
   torch::Tensor prefill(std::initializer_list<int64_t> input_ids) {
     return prefill(std::vector<int64_t>(input_ids));
@@ -70,7 +73,8 @@ private:
     int max_batch_size,
     c10::intrusive_ptr<c10d::Backend> tp,
     const WeightLoader& load_weights,
-    int load_threads
+    int load_threads,
+    bool return_token_ids
     );
   void initialize(
     const std::string& model_path,
@@ -81,7 +85,8 @@ private:
     int max_batch_size,
     c10::intrusive_ptr<c10d::Backend> tp,
     const WeightLoader& load_weights = {},
-    int load_threads = 1
+    int load_threads = 1,
+    bool return_token_ids = false
     );
   void start_tp_workers(
     const std::string& model_path,
@@ -90,11 +95,15 @@ private:
     int max_batch_size,
     const std::vector<int>& devices,
     int load_threads,
-    bool decode_graph
+    bool decode_graph,
+    bool return_token_ids
     );
   void stop_tp_workers();
   torch::Tensor run_tp(std::function<torch::Tensor(Runner&)> work);
   
+  torch::Tensor select_output(torch::Tensor logits) const;
+  bool _return_token_ids = false;
+  bool _return_output = true;
   int64_t _vocab_size;
   int _max_seq_len;
   int _max_batch_size;
