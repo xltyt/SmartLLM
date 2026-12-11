@@ -49,3 +49,11 @@ make -C src
 | 2026-12-04 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching | 4 | 9.2.0 | 3/10 | 154.56 | 11.72 | 3312.6 | 85.36 | 332.5 |
 | 2026-12-04 | Qwen3-4B | SmartLLM | Graph + scatter 按行更新 + continuous batching（双队列） | 8 | 9.0.0 | 3/10 | 174.59 | 14.57 | 2932.5 | 68.65 | 537.7 |
 | 2026-12-04 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching | 8 | 9.2.0 | 3/10 | 218.53 | 12.01 | 2342.9 | 83.26 | 644.6 |
+| 2026-12-11 | Qwen3-4B | SmartLLM | Graph + continuous batching + TP=2 | 1 | 9.0.0 | 3/10 | 40.41 | 9.20 | 12670.9 | 108.71 | 108.0 |
+| 2026-12-11 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching + TP=2 | 1 | 9.2.0 | 3/10 | 82.05 | 11.45 | 6240.3 | 87.34 | 85.3 |
+| 2026-12-11 | Qwen3-4B | SmartLLM | Graph + continuous batching + TP=2 | 4 | 9.0.0 | 3/10 | 124.63 | 11.29 | 4108.1 | 88.61 | 347.9 |
+| 2026-12-11 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching + TP=2 | 4 | 9.2.0 | 3/10 | 171.82 | 11.18 | 2979.8 | 89.41 | 347.9 |
+| 2026-12-11 | Qwen3-4B | SmartLLM | Graph + continuous batching + TP=2 | 8 | 9.0.0 | 3/10 | 198.88 | 12.39 | 2574.5 | 80.73 | 627.1 |
+| 2026-12-11 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching + TP=2 | 8 | 9.2.0 | 3/10 | 257.75 | 12.65 | 1986.4 | 79.08 | 608.4 |
+
+2026-12-11：同机同双卡 910B2，TP=2，BF16，最大序列长度 2048，输入/输出各 512 tokens，贪心生成、忽略 EOS、关闭 profiling；decode graph，vLLM 关闭 prefix caching 和 chunked prefill。TTFT/TPOT 取请求中位数；总输出吞吐包含 prefill 和 HTTP 开销。两者 CANN 版本不同。原始数据及复现脚本：`/sharedata/liuyong1/SmartLLM_Study/logs/qwen3-4b-tp2-graph-20261211/`（`comparison.csv`）。
