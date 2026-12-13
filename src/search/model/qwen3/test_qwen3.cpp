@@ -434,7 +434,7 @@ int64_t greedy_token_id(const torch::Tensor& logits) {
   return torch::argmax(logits.reshape({-1})).item<int64_t>();
 }
 
-#if !USE_GPU
+#if !USE_GPU && !USE_HIP
 class Qwen3StaticDecode : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {

@@ -32,7 +32,7 @@ torch::Device prepare_test_npu() {
 
 }  // namespace
 
-#if !USE_GPU
+#if !USE_GPU && !USE_HIP
 class GraphTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {

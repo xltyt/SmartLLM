@@ -4,6 +4,99 @@
 git submodule update --init --recursive  
 make -C src 
 
+# AMD HIP (Qwen3-4B, eager)
+
+HIP uses `USE_HIP` and ROCm LibTorch's `cuda:N` device names. BF16 weights
+and KV cache, eager inference, continuous batching and RCCL tensor parallelism
+are supported. HIP graph and custom fused kernels are not implemented.
+
+The validated amd0 setup uses C++20 and the installed ROCm Torch
+`2.16.0a0+rocm10.3.0a20261111`. It links the repository ICU 78.3 static
+libraries, with `token/core_bpe.cpp` unchanged. After preparing the C++
+dependencies and repository ICU, build the service with:
+
+```bash
+make -C src/common -j4
+make -C src/search MODE=hip CXX_STANDARD=c++20 \
+  TORCH_ROOT=/opt/venv/lib/python3.12/site-packages/torch \
+  ROCM_HOME=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel -j4
+```
+
+Adjust these paths for another installation and match `TORCH_CXX11_ABI` to
+LibTorch (amd0 uses 1). Missing repository ICU libraries cause the HIP build
+to fail explicitly. To build ICU, run `PLATFORM=amd64 bash src/3rd_party/icu/build.sh` from the repository root.
+
+`src/3rd_party/torch/build.sh` retains an optional HIP source build, installs
+separately under `amd64/local/torch/hip`, and enables distributed/RCCL support.
+That path requires matching Torch and ROCm source versions; this validation
+uses installed Torch and does not rebuild it. CPU/CUDA paths are unchanged.
+
+Single-device eager inference:
+
+```bash
+HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 amd64/bin/llm_service_hip \
+  --model_path=/path/to/Qwen3-4B --device=cuda:0 \
+  --max_seq_len=2048 --max_batch_size=1 --decode_graph=false \
+  --http_port=28800 --logtostderr=true
+```
+
+Two-device eager inference with up to eight active requests:
+
+```bash
+HIP_VISIBLE_DEVICES=0,1 ROCR_VISIBLE_DEVICES=0,1 amd64/bin/llm_service_hip \
+  --model_path=/path/to/Qwen3-4B --tp_devices=0,1 --load_threads=2 \
+  --max_seq_len=2048 --max_batch_size=8 --decode_graph=false \
+  --http_port=28919 --logtostderr=true
+```
+
+`tp_devices` contains logical device IDs after visibility filtering. The TP
+size must divide Q heads, KV heads and MLP intermediate size. Embedding and
+LM head remain replicated; attention and MLP projections are sharded. Only
+rank 0 returns token IDs; every rank participates in the layer reductions.
+Each rank keeps its own KV slots for request admission, completion and reuse.
+TP=2 and batch=1/4/8 are validated against Transformers with the same sharding
+and batch size; logits match exactly in the recorded eight-step tests.
+
+# Perf(HTTP, SmartLLM / vLLM, AMD MI355X, TP=2 eager)
+
+| Date | 实现 | Batch/并发 | 预热/测量（轮） | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
+|------|------|------|------|------|------|------|------|------|
+| 2026-12-13 | SmartLLM HIP | 1 | 3/10 | 22.56 | 19.32 | 22697.5 | 51.75 | 51.65 |
+| 2026-12-13 | vLLM ROCm | 1 | 3/10 | 20.62 | 10.90 | 24833.9 | 91.77 | 91.43 |
+| 2026-12-13 | SmartLLM HIP | 4 | 3/10 | 78.53 | 21.01 | 6519.9 | 47.61 | 189.62 |
+| 2026-12-13 | vLLM ROCm | 4 | 3/10 | 56.62 | 11.79 | 9043.1 | 84.79 | 337.40 |
+| 2026-12-13 | SmartLLM HIP | 8 | 3/10 | 106.96 | 22.00 | 4787.0 | 45.46 | 352.55 |
+| 2026-12-13 | vLLM ROCm | 8 | 3/10 | 80.08 | 14.61 | 6393.7 | 68.45 | 542.07 |
+
+Qwen3-4B，amd0 的 GPU 0/1（MI355X，288 GiB/卡），TP=2，BF16 权重与 KV，最大序列长度 2048。复用 2026-12-11 910B TP=2 的原始客户端及完整 512-token 输入 IDs；输出 512 tokens、贪心、忽略 EOS、关闭思考。每组预热 3 轮、测量 10 轮，每轮同时发起 batch 个请求。338 次请求均完成 512/512 校验，其中 260 次计入统计。本轮两边 prefill/decode 均为 eager；历史 910B 数据使用 decode graph，跨硬件结果不作同模式加速比解释。
+
+TTFT/TPOT 为请求中位数，TTFT 计至首个非空 SSE 文本；TPOT=(请求总耗时−TTFT)/511，Prefill=512000/TTFT(ms)，Output=1000/TPOT(ms)，总吞吐=生成 token 总数/各轮墙钟耗时之和。vLLM 关闭 prefix caching、chunked prefill，使用 `--enforce-eager`。两边每卡有效 KV 容量为 batch×2048 tokens；SmartLLM 分配 144/576/1152 MiB，vLLM 分配 153/585/1161 MiB，后者含一个 128-token 保留块。vLLM 显式设置 KV bytes，`--gpu-memory-utilization=0.04` 用于共享显存环境的启动检查。
+
+本轮使用 C++20、系统 Torch `2.16.0a0+rocm10.3.0a20261111`、vLLM `0.34.1rc1.dev0+g1a71c5098.rocm103`。SmartLLM 为普通 Torch 算子与 RCCL，vLLM 保留默认 ROCM_ATTN 及自定义 all-reduce。顺序测量 SmartLLM batch=1/4/8，再测量 vLLM batch=1/4/8；原有 28800 服务保持驻留。
+
+**共享环境参考数据：** 测量期间其他 SGLang 任务有重启，背景负载未保持恒定。SmartLLM batch=8 有 6/80 个正式请求的 TTFT 约 3345 ms，P95 为 3344.95 ms；未剔除这些样本，也未单独定位其原因。GPU 快照、进程变化和全部请求均已归档；本表不能作为隔离环境的严格性能结论。
+
+单卡与 TP=2 共 12 项测试通过；batch=1/4/8 各 8 步与相同切分/批次的 Transformers 参考 logits 最大误差为 0。HTTP 层 50 次并发/混合请求，以及 SSE、非法请求恢复、取消后续推理均通过。
+
+远端复现脚本：`/root/liuyong/SmartLLM_Study/hip-tp-batch-20261213/benchmark/run.py`；原始数据：同目录的 `run-20261212-173017/`（服务器按 UTC 命名，包含 `comparison.csv`、`audit.json`、启动参数、请求和 GPU 快照）。TP=2 启动脚本：`/root/liuyong/SmartLLM_Study/hip-tp-batch-20261213/start_hip_tp2.sh`，默认端口 28919。
+
+# Perf(HTTP, SmartLLM / vLLM, AMD MI355X, Qwen3-4B)
+
+| Date | 实现 | 模式 | Batch/并发 | 预热/测量（轮） | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
+|------|------|------|------|------|------|------|------|------|------|
+| 2026-12-12 | SmartLLM HIP | eager / TP=1 | 1 | 3/10 | 20.21 | 15.50 | 25338.3 | 64.52 | 66.62 |
+| 2026-12-12 | vLLM ROCm | eager / TP=1 | 1 | 3/10 | 26.47 | 7.29 | 19342.1 | 137.25 | 136.25 |
+
+测试条件：amd0 的同一张 MI355X（GPU 0，288 GiB），Qwen3-4B 原始 BF16 权重、BF16 KV cache；输入/输出各 512 tokens，含模板的完整输入 IDs 相同，贪心生成、忽略 EOS、关闭思考。最大上下文 2048，batch/并发均为 1；两边关闭 graph，vLLM 使用 `--enforce-eager`，关闭 prefix caching 和 chunked prefill。两边 KV cache 有效容量均为 2048 tokens；SmartLLM 分配 288 MiB，vLLM 分配 290.25 MiB，含一个 16-token 保留块。SmartLLM 使用普通 Torch 算子，vLLM 保留默认优化算子；eager 不代表算子实现相同。
+
+正式采样前 GPU 0 空闲。两个对比实例同时驻留，服务就绪后各预热 3 次，然后按 SmartLLM → vLLM → vLLM → SmartLLM 顺序交替发送请求，重复 5 组，每个实现测量 10 次；任一时刻只执行一个测量请求。前期背景服务退出、负载发生变化的试测数据未计入本表。
+
+TTFT/TPOT 取请求中位数。TTFT 从发送 HTTP 请求计至首个非空 SSE 文本，TPOT=(流式请求总耗时−TTFT)/511；Prefill=512000/TTFT(ms)，Output=1000/TPOT(ms)，总输出吞吐=总生成 tokens/测量请求总耗时；均不包含预热、模型加载及实例切换。
+
+TPOT 的 P25–P75：SmartLLM 14.25–15.54 ms；vLLM 7.28–7.31 ms。
+
+版本：PyTorch `2.16.0a0+rocm10.3.0a20261111`，vLLM `0.34.1rc1.dev0+g1a71c5098.rocm103`。vLLM 对比进程设置 `TRITON_LIBHIP_PATH` 指向与 Torch 一致的 HIP 运行库。原始请求、启动命令、GPU 快照及汇总保存在 amd0 的 `/root/liuyong/SmartLLM_Study/hip-benchmark-20261212/run-20261212-105730`；复测脚本为 `/root/liuyong/SmartLLM_Study/hip-benchmark-20261212/benchmark.py`。
+
 # Perf(Qwen3-0.6B, 4070/910B2)
 
 | Date | Content  | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) |

@@ -56,14 +56,15 @@ SOURCES += \
   url_utils.cpp \
   crypt_utils.cpp \
   timer.cpp \
-  murmurhash2.cpp \
-  hash_utils.cpp \
+  murmurhash2.cc \
+  hash_utils.cc \
   file_utils.cpp \
   string_utils.cpp \
   net_utils.cpp
 
 OBJS := $(addprefix $(OBJS_DIR)/,$(patsubst %.cpp,%.o,$(SOURCES)))
 OBJS := $(patsubst %.c,%.o,$(OBJS))
+OBJS := $(patsubst %.cc,%.o,$(OBJS))
 
 all : prep $(APP_DIR)/lib$(BUILD_MODULE_NAME).a test
 

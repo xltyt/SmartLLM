@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "runner.h"
 #include <timer.h>
 #include <algorithm>
 #include <stdexcept>
@@ -12,11 +13,13 @@
 #include <acl/acl_prof.h>
 #include <filesystem>
 #include <csignal>
-#elif USE_GPU
+#elif USE_GPU || USE_HIP
 #include <torch/cuda.h>
 #endif
+#if USE_HIP
+#include <c10/core/DeviceGuard.h>
+#endif
 #include <string_utils.h>
-#include "runner.h"
 #include "token/qwen_token.h"
 
 #if USE_NPU
@@ -151,17 +154,22 @@ Engine::Engine(
   std::vector<int> devices;
   std::string primary_device = device;
   if (!tp_devices.empty()) {
-#if USE_NPU
+#if USE_NPU || USE_HIP
     std::set<int> ids;
     mycommon::str_split_int(tp_devices, ",", ids);
     if (ids.size() < 2 || *ids.begin() < 0) {
       throw std::invalid_argument("TP requires at least two nonnegative device IDs");
     }
     devices.assign(ids.begin(), ids.end());
+#if USE_NPU
     primary_device = "npu:" + std::to_string(devices.front());
     LOG(INFO) << "Engine::Engine NPU[" << std::to_string(devices.front()) << "]";
 #else
-    throw std::invalid_argument("Threaded TP requires an NPU build");
+    primary_device = "cuda:" + std::to_string(devices.front());
+    LOG(INFO) << "Engine::Engine HIP TP devices=" << tp_devices;
+#endif
+#else
+    throw std::invalid_argument("Threaded TP requires an NPU or HIP build");
 #endif
   }
   _tokenizer = std::make_unique<QwenToken>(model_path, tokenizer_slots);
@@ -316,6 +324,10 @@ void Engine::run(
   std::string session_dir;
 #endif
   try {
+#if USE_HIP
+    // The inference thread owns the HIP device/stream state for Runner's lifetime.
+    c10::DeviceGuard device_guard{torch::Device(device)};
+#endif
 #if USE_NPU
     if (decode_graph && setenv("TASK_QUEUE_ENABLE", "1", 1) != 0) {
       throw std::runtime_error("Cannot configure NPU queue mode");
@@ -332,7 +344,11 @@ void Engine::run(
     if (!profile_dir.empty()) {
       throw std::invalid_argument("Profiling requires an NPU build");
     }
+#if USE_HIP
+    const auto dtype = torch::kBFloat16;
+#else
     const auto dtype = torch::kHalf;
+#endif
 #endif
     // Runner is destroyed on the inference thread before NPU finalization.
     Runner runner(model_path, torch::Device(device), dtype, max_seq_len, decode_graph, max_batch_size, tp_devices, load_threads, /*return_token_ids=*/true);
@@ -360,7 +376,7 @@ void Engine::run(
     }
 #if USE_NPU
     torch::npu::synchronize();
-#elif USE_GPU
+#elif USE_GPU || USE_HIP
     torch::cuda::synchronize();
 #endif
     ready.set_value();

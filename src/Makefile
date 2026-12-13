@@ -12,6 +12,11 @@ all : prep
 # apt install clang-tidy
 
 prep:
+ifeq ($(MODE),hip)
+	$(MAKE) -C 3rd_party MODE=hip
+	$(MAKE) -C common -j$(CPU_COUNT)
+	$(MAKE) -C search MODE=hip -j$(CPU_COUNT)
+else
 ifeq ($(ARCH), x86_64)
 	@echo "\033[32m=====> Build amd64...\033[0m"
 	make -C 3rd_party
@@ -27,6 +32,7 @@ ifeq ($(ARCH), aarch64)
 	MODE=npu PLATFORM=arm make -j16 -C search -j$(CPU_COUNT)
 endif
 	@echo "\033[32m=====> Build Done\033[0m"
+endif
 
 clean:
 	make clean -C common

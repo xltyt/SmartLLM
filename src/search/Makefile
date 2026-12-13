@@ -4,7 +4,10 @@ DATE = $(shell date "+%Y%m%d%H")
 ARCH := $(shell uname -m)
 
 MODE ?= cpu
+CXX_STANDARD ?= $(if $(filter hip,$(MODE)),c++20,c++17)
 CUDA_VERSION ?= 12.2
+ROCM_HOME ?= $(if $(ROCM_PATH),$(ROCM_PATH),/opt/rocm)
+TORCH_CXX11_ABI ?= 1
 CANN_VERSION ?= 9.0.0
 CANN_HOME ?= $(if $(ASCEND_HOME_PATH),$(ASCEND_HOME_PATH),/usr/local/Ascend/ascend-toolkit/latest)
 PLATFORM ?= amd64
@@ -22,6 +25,10 @@ else
   else
     BUILD_MODULE_NAME=llm_service
   endif
+endif
+
+ifeq ($(MODE),hip)
+  BUILD_MODULE_NAME=llm_service_hip
 endif
 
 ifeq ($(PLATFORM),arm)
@@ -69,6 +76,11 @@ else
   endif
 endif
 
+ifeq ($(MODE),hip)
+  TORCH_ROOT = $(THIRD_DIR)/torch/hip
+  TORCH_LIB = -Wl,--no-as-needed -ltorch_hip -lc10_hip -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
+endif
+
 CUDA_INCLUDE ?= 
 ifeq ($(MODE),gpu)
   CUDA_INCLUDE = -I/usr/local/cuda-$(CUDA_VERSION)/include
@@ -86,6 +98,10 @@ ifeq ($(MODE),gpu)
   CUDA_LIB += -Wl,-rpath=/usr/local/cuda-$(CUDA_VERSION)/lib64/ 
   #CUDA_LIB += /usr/local/cuda-$(CUDA_VERSION)/lib64/stubs/libnvidia-ml.so
 endif
+ifeq ($(MODE),hip)
+  CUDA_INCLUDE = -I$(ROCM_HOME)/include
+  CUDA_LIB = -L$(ROCM_HOME)/lib -lrccl -Wl,-rpath,$(ROCM_HOME)/lib -Wl,-rpath,$(TORCH_ROOT)/lib
+endif
 INCLUDES += \
   -I. \
   -I../common \
@@ -99,6 +115,12 @@ INCLUDES += \
 
 ABSL_LIB = -labsl_cord -labsl_cordz_info -labsl_cord_internal -labsl_cordz_functions -labsl_cordz_handle -labsl_crc_cord_state -labsl_crc32c -labsl_crc_internal -labsl_crc_cpu_detect -labsl_str_format_internal -labsl_raw_hash_set -labsl_hash -labsl_city -labsl_bad_variant_access -labsl_low_level_hash -labsl_hashtablez_sampler -labsl_exponential_biased -labsl_synchronization -labsl_graphcycles_internal -labsl_kernel_timeout_internal -labsl_stacktrace -labsl_symbolize -labsl_debugging_internal -labsl_demangle_internal -labsl_malloc_internal -labsl_time -labsl_civil_time -labsl_strings -labsl_strings_internal -labsl_string_view -labsl_base -lrt -labsl_spinlock_wait -labsl_int128 -labsl_time_zone -labsl_bad_optional_access -labsl_throw_delegate -labsl_raw_logging_internal -labsl_log_severity
 
+ICU_LIB = -licuuc -licuio -licudata
+ifeq ($(MODE),hip)
+  # Use the repository ICU explicitly; never fall back to a system ICU.
+  ICU_LIB = -Wl,--start-group $(THIRD_DIR)/lib/libicuio.a $(THIRD_DIR)/lib/libicui18n.a $(THIRD_DIR)/lib/libicuuc.a $(THIRD_DIR)/lib/libicudata.a -Wl,--end-group
+endif
+
 BASE_LIBS += $(THIRD_DIR)/../lib/libmycommon.a
 BASE_LIBS += \
   -L$(TORCH_ROOT)/lib $(TORCH_LIB) \
@@ -108,7 +130,7 @@ BASE_LIBS += \
   -lsafetensors_cpp \
   -lboost_system -lboost_filesystem -lboost_regex \
   -lpcre2-32 -lpcre2-16 -lpcre2-8 \
-  -licuuc -licuio -licudata \
+  $(ICU_LIB) \
   -lprotoc -lprotobuf \
   -lleveldb -llz4 -lsnappy \
   -lglog \
@@ -135,7 +157,11 @@ ifeq ($(MODE),npu)
   CFLAGS += -include $(CANN_HOME)/include/acl/acl.h
   CFLAGS += -DUSE_NPU=1 -DMY_CANN_VERSION=\"$(CANN_VERSION)\" -DGLIBCXX_USE_CXX11_ABI=1
 endif
-CFLAGS    += -O2 -g -std=c++17 -fopenmp -static-libstdc++ -static-libgcc
+CFLAGS    += -O2 -g -std=$(CXX_STANDARD) -fopenmp -static-libstdc++ -static-libgcc
+ifeq ($(MODE),hip)
+  CFLAGS := $(filter-out -static-libstdc++ -static-libgcc,$(CFLAGS))
+  CFLAGS += -DUSE_HIP=1 -DUSE_ROCM=1 -D__HIP_PLATFORM_AMD__=1 -DUSE_C10D_NCCL=1 -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_CXX11_ABI)
+endif
 ifeq ($(PLATFORM),amd64)
   CFLAGS += -mavx -mavx2
   #CFLAGS += -march=native
@@ -144,8 +170,8 @@ CFLAGS	  += -DNDEBUG -DFORTIFY_SOURCE=2 -fPIC
 CFLAGS	  += -Wno-deprecated-declarations
 #CFLAGS    += -DMKL_ILP64 -m64 -I${MKLROOT}/include
 LIBPATHS  +=
-CPPFLAGS  = $(CFLAGS) -std=c++17
-CXXFLAGS  = $(CFLAGS) -std=c++17
+CPPFLAGS  = $(CFLAGS) -std=$(CXX_STANDARD)
+CXXFLAGS  = $(CFLAGS) -std=$(CXX_STANDARD)
 
 SOURCES += \
   utils/model_utils.o \
@@ -177,7 +203,12 @@ all : prep $(BINS) test
 .PHONY: prep
 
 prep:
-	@mkdir -p $(OBJS_DIR)
+	@mkdir -p $(OBJS_DIR) $(APP_DIR) $(TEST_DIR)
+ifeq ($(MODE),hip)
+	@for path in include/unicode/utf.h include/unicode/uchar.h lib/libicuuc.a lib/libicuio.a lib/libicui18n.a lib/libicudata.a; do \
+	  test -f "$(THIRD_DIR)/$$path" || { echo "Missing repository ICU: $(THIRD_DIR)/$$path; build src/3rd_party/icu first" >&2; exit 1; }; \
+	done
+endif
 
 $(APP_DIR)/$(BUILD_MODULE_NAME) : $(OBJS_PB) $(OBJS) $(OBJS_DIR)/main.o
 ifeq ($(MODE),gpu)
@@ -209,6 +240,13 @@ else
   endif
 endif
 TEST_MODEL_UTILS_MODULE_NAME=test_module_utils
+ifeq ($(MODE),hip)
+  TEST_LAYERS_MODULE_NAME=test_layers_hip
+  TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3_hip
+  TEST_RUNNER_MODULE_NAME=test_runner_hip
+  TEST_KV_CACHE_MODULE_NAME=test_kv_cache_hip
+  TEST_GRAPH_MODULE_NAME=test_graph_hip
+endif
 
 test: \
 	$(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) \
