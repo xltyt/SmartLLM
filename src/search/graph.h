@@ -5,11 +5,16 @@
 #include <torch/torch.h>
 #include <vector>
 
-#if USE_NPU
+#if USE_NPU || USE_HIP
 #include <memory>
 #include <optional>
+#endif
+#if USE_NPU
 #include <torch_npu/csrc/core/npu/NPUGraph.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
+#elif USE_HIP
+#include <ATen/hip/HIPGraph.h>
+#include <c10/hip/HIPStream.h>
 #endif
 
 class Qwen3ForCausalLM;
@@ -55,16 +60,23 @@ private:
   int64_t _replays = 0;
   bool _capture_failed = false;
 
+#if USE_NPU || USE_HIP
 #if USE_NPU
+  using Stream = c10_npu::NPUStream;
+  using DeviceGraph = c10_npu::NPUGraph;
+#else
+  using Stream = c10::cuda::CUDAStream;
+  using DeviceGraph = at::cuda::CUDAGraph;
+#endif
   void update_inputs(
     const std::vector<int64_t>& token_ids,
     const std::vector<int64_t>& positions
     );
-  void order_stream(c10_npu::NPUStream current);
+  void order_stream(Stream current);
   void capture(
     const std::vector<int64_t>& token_ids,
     const std::vector<int64_t>& positions,
-    c10_npu::NPUStream caller_stream
+    Stream caller_stream
     );
 
   torch::Tensor _host_input;
@@ -72,10 +84,10 @@ private:
   torch::Tensor _token;
   torch::Tensor _position;
   torch::Tensor _output;
-  std::optional<c10_npu::NPUStream> _previous_stream;
-  std::optional<c10_npu::NPUStream> _capture_stream;
+  std::optional<Stream> _previous_stream;
+  std::optional<Stream> _capture_stream;
   // Allocate lazily under the device guard; destroy before its IO references.
-  std::unique_ptr<c10_npu::NPUGraph> _graph;
+  std::unique_ptr<DeviceGraph> _graph;
 #endif
 };
 

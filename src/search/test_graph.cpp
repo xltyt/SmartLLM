@@ -6,11 +6,14 @@
 #include <torch/torch.h>
 #if USE_NPU
 #include <torch_npu/torch_npu.h>
+#elif USE_HIP
+#include <torch/cuda.h>
+#include <c10/hip/HIPGuard.h>
 #endif
 #include "graph.h"
 #include "model/qwen3/qwen3.h"
 
-DEFINE_bool(decode_graph, false, "Use NPU graph for single-token decode; prefill remains eager");
+DEFINE_bool(decode_graph, false, "Use NPU/HIP graph for single-token decode; prefill remains eager");
 
 namespace {
 
@@ -32,18 +35,22 @@ torch::Device prepare_test_npu() {
 
 }  // namespace
 
-#if !USE_GPU && !USE_HIP
+#if !USE_GPU
 class GraphTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
 #if USE_NPU
     device = prepare_test_npu();
+#elif USE_HIP
+    device = torch::Device(torch::kCUDA, 0);
 #endif
   }
 
   static void TearDownTestSuite() {
 #if USE_NPU
     torch::npu::synchronize();
+#elif USE_HIP
+    torch::cuda::synchronize();
 #endif
   }
 
@@ -101,7 +108,7 @@ TEST_F(GraphTest, MatchesEagerAcrossPositionsAndStaleCacheTail) {
       << "position " << pos
       << ", max_abs_error " << (actual_fp32 - expected_fp32).abs().max().item<float>();
   }
-#if USE_NPU
+#if USE_NPU || USE_HIP
   if (FLAGS_decode_graph) {
     DecodeGraph graph(model, 32);
     EXPECT_THROW(graph.forward(1, -1), c10::Error);
@@ -137,7 +144,7 @@ TEST_F(GraphTest, MatchesEagerAcrossPositionsAndStaleCacheTail) {
   EXPECT_EQ(frequency_address, model.named_buffers()["model.rotary_emb.inv_freq"].data_ptr());
 }
 
-#if USE_NPU
+#if USE_NPU || USE_HIP
 class GraphBatchTest : public GraphTest {
 protected:
   void SetUp() override {
@@ -272,6 +279,62 @@ TEST_F(GraphBatchTest, TokenOutputsMatchArgmaxAndSurviveReplay) {
   EXPECT_EQ(discard.replay_count(), 2);
 }
 
+#if USE_HIP
+TEST_F(GraphTest, EightRowsReplayAcrossStreamsAndCacheReset) {
+  if (!FLAGS_decode_graph) GTEST_SKIP() << "Requires --decode_graph";
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(177);
+  KVCache cache(2, 8, 2, 16, 32, torch::kBFloat16, device);
+  Qwen3ForCausalLM model(64, 32, 2, 4, 2, 16, 64, 1e-6f, &cache);
+  for (auto& item : model.named_parameters()) {
+    if (item.key().find("norm") != std::string::npos) item.value().fill_(1);
+    else item.value().normal_(0, .05);
+  }
+  model.eval();
+  model.to(device);
+  model.to(torch::kBFloat16);
+  model.prepare_fused_weights();
+  std::vector<std::vector<int64_t>> prompts;
+  for (int row = 0; row < 8; ++row) prompts.emplace_back(1 + row % 5, row + 1);
+  const auto options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+  std::vector<torch::Tensor> expected, retained;
+  auto inputs = [&](int step, std::vector<int64_t>& tokens, std::vector<int64_t>& positions) {
+    for (int row = 0; row < 8; ++row) {
+      tokens.push_back(20 + row + step);
+      positions.push_back(prompts[row].size() + step);
+    }
+  };
+  (void)model.forward(prompts);
+  for (int step = 0; step < 4; ++step) {
+    std::vector<int64_t> tokens, positions;
+    inputs(step, tokens, positions);
+    expected.push_back(model.forward_static_decode(
+        torch::tensor(tokens, options).view({8, 1}),
+        DecodeContext{torch::tensor(positions, options), 32}).cpu());
+  }
+  DecodeGraph graph(model, 32, 8);
+  const auto alternate = c10::cuda::getStreamFromPool(false, device.index());
+  for (int run = 0; run < 2; ++run) {
+    cache.reset();
+    (void)model.forward(prompts);
+    for (int step = 0; step < 4; ++step) {
+      std::vector<int64_t> tokens, positions;
+      inputs(step, tokens, positions);
+      // Explicitly order the preceding prefill before using another stream.
+      torch::cuda::synchronize(device.index());
+      std::optional<c10::cuda::CUDAStreamGuard> guard;
+      if (step % 2) guard.emplace(alternate);
+      auto output = graph.forward(tokens, positions);
+      EXPECT_TRUE(torch::equal(output.cpu(), expected[step]));
+      if (!run) retained.push_back(output);
+    }
+  }
+  for (int step = 0; step < 4; ++step) EXPECT_TRUE(torch::equal(retained[step].cpu(), expected[step]));
+  EXPECT_EQ(graph.capture_count(), 1);
+  EXPECT_EQ(graph.replay_count(), 8);
+}
+#endif
+
 #endif
 #endif
 
@@ -284,15 +347,17 @@ int main(int argc, char *argv[]) {
   }
   if (FLAGS_decode_graph) {
     if (!DecodeGraph::supported()) {
-      std::fprintf(stderr, "--decode_graph=true requires an NPU build\n");
+      std::fprintf(stderr, "--decode_graph=true requires an NPU or HIP build\n");
       return 2;
     }
+#if USE_NPU
     // TorchNPU capture requires queue mode. Configure it before NPU startup;
     // only the explicit command-line flag selects the graph execution path.
     if (setenv("TASK_QUEUE_ENABLE", "1", 1) != 0) {
       std::perror("Cannot configure TASK_QUEUE_ENABLE for NPU graph");
       return 2;
     }
+#endif
   }
   std::fprintf(stderr, "Qwen3 mode: prefill=eager, decode=%s\n",
                FLAGS_decode_graph ? "graph" : "static-eager");

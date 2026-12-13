@@ -34,7 +34,7 @@
 #include <sstream>
 #include <filesystem>
 
-DEFINE_bool(decode_graph, false, "Use NPU graph for single-token decode; prefill remains eager");
+DEFINE_bool(decode_graph, false, "Use NPU/HIP graph for single-token decode; prefill remains eager");
 DEFINE_string(tp_devices, "", "Device IDs for threaded Runner tests, e.g. 0,1");
 DEFINE_string(tp_model_path, "/data/Qwen3-0.6B", "Checkpoint for threaded Runner tests");
 DEFINE_string(dtype, "fp32", "Computation dtype for Runner/MLP TP tests: fp32 or bf16");
@@ -832,15 +832,17 @@ int main(int argc, char *argv[]) {
   }
   if (FLAGS_decode_graph) {
     if (!DecodeGraph::supported()) {
-      std::fprintf(stderr, "--decode_graph=true requires an NPU build\n");
+      std::fprintf(stderr, "--decode_graph=true requires an NPU or HIP build\n");
       return 2;
     }
+#if USE_NPU
     // TorchNPU capture requires queue mode. Configure it before NPU startup;
     // only the explicit command-line flag selects the graph execution path.
     if (setenv("TASK_QUEUE_ENABLE", "1", 1) != 0) {
       std::perror("Cannot configure TASK_QUEUE_ENABLE for NPU graph");
       return 2;
     }
+#endif
   }
 #if USE_GPU || USE_HIP
   const char* eager_decode = "eager";

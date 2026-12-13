@@ -111,8 +111,11 @@ void Runner::initialize(
   _return_output = !return_token_ids || !tp || tp->getRank() == 0;
   _max_batch_size = max_batch_size;
   TORCH_CHECK(max_seq_len > 0, "Runner max sequence length must be positive");
-  TORCH_CHECK(!decode_graph || (DecodeGraph::supported() && device.is_privateuseone()),
-              "Decode graph requires an NPU build and device");
+  TORCH_CHECK(!decode_graph || DecodeGraph::supported(),
+              "Decode graph requires an NPU or HIP build");
+#if !USE_HIP
+  TORCH_CHECK(!decode_graph || device.is_privateuseone(), "Decode graph requires an NPU device");
+#endif
   std::ifstream config_file(model_path + "/config.json");
   TORCH_CHECK(config_file.is_open(), "Cannot open model config: ", model_path, "/config.json");
   auto config = nlohmann::json::parse(config_file);
@@ -336,7 +339,10 @@ void Runner::start_tp_workers(
           lock.unlock();
 #if USE_HIP
           if (failed) group->abort();
-          else group->shutdown();
+          // Captured RCCL work may retain communicator resources. Release the
+          // graphs while the group is still alive, after all replay work ends.
+          runner._decode_graphs.clear();
+          if (!failed) group->shutdown();
 #endif
         }
         catch (...) {

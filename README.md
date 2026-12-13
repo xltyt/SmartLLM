@@ -8,7 +8,8 @@ make -C src
 
 HIP uses `USE_HIP` and ROCm LibTorch's `cuda:N` device names. BF16 weights
 and KV cache, eager inference, continuous batching and RCCL tensor parallelism
-are supported. HIP graph and custom fused kernels are not implemented.
+are supported. Decode graph captures fixed token/position inputs and greedy
+argmax; prefill remains eager. Custom fused kernels are not implemented.
 
 The validated amd0 setup uses C++20 and the installed ROCm Torch
 `2.16.0a0+rocm10.3.0a20261111`. It links the repository ICU 78.3 static
@@ -56,6 +57,11 @@ rank 0 returns token IDs; every rank participates in the layer reductions.
 Each rank keeps its own KV slots for request admission, completion and reuse.
 TP=2 and batch=1/4/8 are validated against Transformers with the same sharding
 and batch size; logits match exactly in the recorded eight-step tests.
+
+Use `--decode_graph=true` with the same single-device or TP command to enable
+HIP decode graphs. Startup captures batch sizes 1 through `max_batch_size`;
+requests replay the appropriate graph and keep their independent KV positions.
+Rank 0 returns token IDs, and other ranks retain the captured RCCL reductions.
 
 # Perf(HTTP, SmartLLM / vLLM, AMD MI355X, TP=2 eager)
 
@@ -210,3 +216,31 @@ msprof --export=on --output=/path/to/logs/profile/session-ABC123
 每轮使用独立的 `session-*/PROF_*` 目录，可重复开始、停止。两个接口只接受 POST，否则返回 405；未配置采集目录、重复开始或未开始就停止返回 400。
 
 `profile_dir` 的相对路径以服务工作目录为准。Profiling 会影响性能，基准测速时应关闭采集。
+# Profile (HIP)
+
+HIP reuses `--profile_dir` and the `/start_profile` / `/stop_profile` endpoints.
+Start the HIP service with a directory, for example:
+
+~~~bash
+HIP_VISIBLE_DEVICES=0,1 ROCR_VISIBLE_DEVICES=0,1 amd64/bin/llm_service_hip \
+  --model_path=/data/Qwen3-4B --tp_devices=0,1 --max_seq_len=2048 \
+  --max_batch_size=8 --decode_graph=true --profile_dir=logs/hip-profile \
+  --http_port=28800 --logtostderr=true
+
+curl -X POST http://127.0.0.1:28800/start_profile
+curl -N http://127.0.0.1:28800/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"介绍一下人工智能","max_tokens":32,"stream":true}'
+curl -X POST http://127.0.0.1:28800/stop_profile
+~~~
+
+Stop returns the absolute `session-*/` directory. Open its `trace.json` in
+Perfetto or a Chrome trace viewer; it includes CPU operators on the inference/TP
+threads, HIP kernels on both devices, RCCL work and graph launches. Every
+collection gets a new directory. Start/stop commands drain earlier inference
+work through the Engine queue. Missing `profile_dir`, duplicate start or stop
+while inactive return HTTP 400; the endpoints require POST.
+
+Two TP=2 graph profiling sessions were checked for both GPU devices, CPU thread
+coverage, RCCL kernels and graph launches. Profiling is disabled during all
+performance measurements.

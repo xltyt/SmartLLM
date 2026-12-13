@@ -100,7 +100,7 @@ ifeq ($(MODE),gpu)
 endif
 ifeq ($(MODE),hip)
   CUDA_INCLUDE = -I$(ROCM_HOME)/include
-  CUDA_LIB = -L$(ROCM_HOME)/lib -lrccl -Wl,-rpath,$(ROCM_HOME)/lib -Wl,-rpath,$(TORCH_ROOT)/lib
+  CUDA_LIB = -L$(ROCM_HOME)/lib -lamdhip64 -lrccl -Wl,-rpath,$(ROCM_HOME)/lib -Wl,-rpath,$(TORCH_ROOT)/lib
 endif
 INCLUDES += \
   -I. \

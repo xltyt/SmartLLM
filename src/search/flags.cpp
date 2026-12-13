@@ -27,7 +27,7 @@ DEFINE_string(tp_devices, "", "Comma-separated logical NPU/HIP device IDs for th
 DEFINE_int32(load_threads, 1, "Maximum concurrent safetensors shard reads");
 DEFINE_int32(max_seq_len, 2048, "KV cache capacity per request");
 DEFINE_int32(max_batch_size, 1, "Maximum active requests for continuous batching (CPU/NPU/HIP)");
-DEFINE_bool(decode_graph, false, "Use NPU graph for decode");
-DEFINE_string(profile_dir, "", "NPU profiling output directory; empty disables profiling");
+DEFINE_bool(decode_graph, false, "Use NPU/HIP graph for decode");
+DEFINE_string(profile_dir, "", "NPU/HIP profiling output directory; empty disables profiling");
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

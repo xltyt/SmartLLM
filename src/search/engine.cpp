@@ -11,13 +11,16 @@
 #include <torch_npu/torch_npu.h>
 #include <acl/acl.h>
 #include <acl/acl_prof.h>
-#include <filesystem>
 #include <csignal>
 #elif USE_GPU || USE_HIP
 #include <torch/cuda.h>
 #endif
 #if USE_HIP
 #include <c10/core/DeviceGuard.h>
+#include <torch/csrc/autograd/profiler_kineto.h>
+#endif
+#if USE_NPU || USE_HIP
+#include <filesystem>
 #endif
 #include <string_utils.h>
 #include "token/qwen_token.h"
@@ -96,6 +99,68 @@ static aclprofConfig* init_profile(
   return config;
 }
 
+#endif
+
+#if USE_HIP
+namespace {
+// The Engine control queue serializes profiling with all inference work.
+// Global CPU callbacks include the persistent TP threads, not just Engine.
+class HipProfiler {
+public:
+  HipProfiler(const std::string& directory, std::vector<int> devices) :
+      _directory(directory), _devices(std::move(devices)) {}
+
+  ~HipProfiler() {
+    if (_active) {
+      try { stop(); }
+      catch (const std::exception& error) {
+        LOG(ERROR) << "HIP profiling shutdown: " << error.what();
+      }
+    }
+  }
+
+  std::string start() {
+    if (_directory.empty()) throw std::invalid_argument("Profiling is disabled; set --profile_dir");
+    if (_active) throw std::invalid_argument("Profiling is already active");
+    synchronize();
+    std::filesystem::create_directories(_directory);
+    auto pattern = (std::filesystem::absolute(_directory) / "session-XXXXXX").string();
+    TORCH_CHECK(mkdtemp(pattern.data()) != nullptr, "Cannot create profiling session directory");
+    _session = pattern;
+    using namespace torch::profiler::impl;
+    ExperimentalConfig experimental;
+    experimental.profile_all_threads = true;
+    const ProfilerConfig config(ProfilerState::KINETO, false, false, false, false, false, experimental);
+    const std::set<ActivityType> activities{ActivityType::CPU, ActivityType::CUDA};
+    torch::autograd::profiler::prepareProfiler(config, activities);
+    torch::autograd::profiler::enableProfiler(config, activities);
+    _active = true;
+    LOG(INFO) << "HIP profiling started: " << _session;
+    return _directory;
+  }
+
+  std::string stop() {
+    if (_directory.empty()) throw std::invalid_argument("Profiling is disabled; set --profile_dir");
+    if (!_active) throw std::invalid_argument("Profiling is not active");
+    synchronize();
+    auto trace = torch::autograd::profiler::disableProfiler();
+    _active = false;
+    TORCH_CHECK(trace, "HIP profiler returned no trace");
+    trace->save(_session + "/trace.json");
+    LOG(INFO) << "HIP profiling saved: " << _session << "/trace.json";
+    return _session;
+  }
+
+private:
+  void synchronize() const {
+    for (int id : _devices) torch::cuda::synchronize(id);
+  }
+  std::string _directory;
+  std::vector<int> _devices;
+  std::string _session;
+  bool _active = false;
+};
+}  // namespace
 #endif
 
 // Token boundaries can split a UTF-8 character. Hold an incomplete suffix;
@@ -341,11 +406,15 @@ void Engine::run(
     }
     const auto dtype = torch::kBFloat16;
 #else
+#if !USE_HIP
     if (!profile_dir.empty()) {
       throw std::invalid_argument("Profiling requires an NPU build");
     }
+#endif
 #if USE_HIP
     const auto dtype = torch::kBFloat16;
+    HipProfiler hip_profiler(profile_dir, tp_devices.empty()
+        ? std::vector<int>{torch::Device(device).index()} : tp_devices);
 #else
     const auto dtype = torch::kHalf;
 #endif
@@ -460,6 +529,9 @@ void Engine::run(
           TORCH_CHECK(finalize_ret == ACL_SUCCESS, "aclprofFinalize failed: ", finalize_ret);
         }
         result.profile_dir = start ? profile_dir : session_dir;
+#elif USE_HIP
+        result.profile_dir = job->type == Job::Type::StartProfile
+            ? hip_profiler.start() : hip_profiler.stop();
 #else
         throw std::invalid_argument("Profiling requires an NPU build");
 #endif
