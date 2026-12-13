@@ -63,6 +63,39 @@ HIP decode graphs. Startup captures batch sizes 1 through `max_batch_size`;
 requests replay the appropriate graph and keep their independent KV positions.
 Rank 0 returns token IDs, and other ranks retain the captured RCCL reductions.
 
+# Perf(HTTP, AMD MI355X, Qwen3-4B, HIP graph)
+
+2026-12-13：TP=2，在服务器重建后的同一环境中复测 eager 与 graph。
+
+| 实现 | Decode | Batch/并发 | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
+|------|------|------|------|------|------|------|------|
+| SmartLLM HIP | eager | 1 | 25.36 | 22.66 | 20190.5 | 44.13 | 44.07 |
+| SmartLLM HIP | graph | 1 | 27.44 | 7.94 | 18660.1 | 125.97 | 125.37 |
+| vLLM ROCm | eager | 1 | 21.51 | 11.09 | 23800.3 | 90.18 | 89.71 |
+| vLLM ROCm | graph | 1 | 21.23 | 5.47 | 24120.4 | 182.94 | 181.90 |
+| SmartLLM HIP | eager | 4 | 83.16 | 24.01 | 6156.9 | 41.64 | 168.45 |
+| SmartLLM HIP | graph | 4 | 72.46 | 9.81 | 7065.6 | 101.89 | 402.51 |
+| vLLM ROCm | eager | 4 | 56.39 | 11.76 | 9078.9 | 85.00 | 335.20 |
+| vLLM ROCm | graph | 4 | 49.84 | 6.10 | 10273.7 | 163.93 | 645.99 |
+| SmartLLM HIP | eager | 8 | 113.00 | 25.07 | 4530.8 | 39.89 | 309.06 |
+| SmartLLM HIP | graph | 8 | 99.55 | 11.90 | 5143.0 | 84.06 | 619.95 |
+| vLLM ROCm | eager | 8 | 79.12 | 14.42 | 6471.4 | 69.37 | 548.48 |
+| vLLM ROCm | graph | 8 | 73.08 | 6.46 | 7005.8 | 154.89 | 1214.66 |
+
+SmartLLM 启用 graph 后，总吞吐相对本轮 eager 在 batch=1/4/8 下分别提升 **2.84× / 2.39× / 2.01×**；vLLM 分别提升 2.03× / 1.93× / 2.21×。本轮 vLLM graph 的总吞吐仍高于 SmartLLM graph。
+
+配置沿用 910B TP=2 的客户端、完整 512-token 输入 IDs 和指标口径：MI355X GPU 0/1、Qwen3-4B BF16、最大上下文 2048、输入/输出各 512 tokens、贪心、忽略 EOS、关闭思考；每组预热 3 轮、测量 10 轮。共 676 次请求通过 512/512 校验，520 次计入正式统计。TTFT/TPOT 取请求中位数，TPOT=(请求总耗时−TTFT)/511；Prefill=512000/TTFT(ms)，Output=1000/TPOT(ms)，总吞吐=生成 token 总数/各轮墙钟耗时之和。
+
+两边 prefill 保持 eager，性能采集中关闭 profiling。vLLM eager 使用 `--enforce-eager`；graph 使用 `--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY",...}'`，关闭 TorchCompile，捕获 batch=1 至当前最大 batch。关闭 prefix caching 和 chunked prefill。两边每卡有效 KV 容量为 batch×2048 tokens；vLLM 使用 128-token block，显式分配的 KV bytes 另含一个保留块。SmartLLM 保持普通 Torch 算子与 RCCL；vLLM 保留默认优化算子及自定义 all-reduce。
+
+同一批次按 vLLM graph/eager、SmartLLM graph/eager 顺序测量，再进入下一批次；每个实例独立加载，测完退出。启动就绪后才计时。全程推理进程集合的前后核对未发现外部进程变化。服务器已更换为新的 worker-0 容器，因此本轮提升率使用本轮 eager 对照，未使用历史容器的数据作分母。Torch `2.16.0a0+rocm10.3.0a20261111`、vLLM `0.34.1rc1.dev0+g1a71c5098.rocm103`，C++20，仓库 ICU 78.3。
+
+batch=8 的 SmartLLM eager/graph 各有 6/80 个正式请求出现首 token 长尾，TTFT P95 分别为 3416.66 / 4375.33 ms。所有样本均保留，长尾原因尚未定位。
+
+23 项单卡/TP=2 正确性与生命周期测试、50 次并发 HTTP 验证及两次 profiling 采集通过。每份 profile 均包含 GPU 0/1、3 个 CPU 线程、RCCL kernel 和 graph launch；采集文件为独立 session 下的 `trace.json`。
+
+远端资料目录：`/root/liuyong/SmartLLM_Study/hip-profile-graph-20261213/`。性能脚本为 `benchmark/run.py`，原始数据位于 `benchmark/run-20261213-014714/`，包含 `comparison.csv`、`benefit.json`、`audit.json`、启动命令、全部请求和 GPU 快照；功能/profile 验证见 `http-profile-validation.json`。启动脚本为 `start_hip_graph.sh`，默认端口 28800。
+
 # Perf(HTTP, SmartLLM / vLLM, AMD MI355X, TP=2 eager)
 
 | Date | 实现 | Batch/并发 | 预热/测量（轮） | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
