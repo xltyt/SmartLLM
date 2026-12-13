@@ -82,6 +82,38 @@ and greedy-token comparisons. The independent Transformers packed reference
 uses ordinary Torch operators rather than these HIP kernels. Kernel-level
 checks also cover rounding, GQA/broadcast layouts and packed-storage values.
 
+# Perf(HTTP, AMD MI355X, Qwen3-4B, HIP fusion)
+
+2026-12-13：TP=2，prefill eager、decode graph，对比同一二进制的未融合/融合路径及 vLLM。
+
+| 实现 | 路径 | Batch/并发 | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
+|------|------|------|------|------|------|------|------|
+| SmartLLM HIP | 未融合 | 1 | 36.37 | 17.70 | 14076.4 | 56.51 | 55.40 |
+| SmartLLM HIP | 融合 | 1 | 16.91 | 4.98 | 30276.4 | 200.70 | 199.52 |
+| vLLM ROCm | 参考 | 1 | 21.22 | 5.49 | 24133.2 | 182.18 | 180.52 |
+| SmartLLM HIP | 未融合 | 4 | 70.48 | 9.89 | 7264.0 | 101.07 | 400.58 |
+| SmartLLM HIP | 融合 | 4 | 44.35 | 6.42 | 11545.7 | 155.76 | 615.91 |
+| vLLM ROCm | 参考 | 4 | 50.41 | 6.16 | 10157.0 | 162.23 | 637.99 |
+| SmartLLM HIP | 未融合 | 8 | 100.22 | 11.92 | 5108.7 | 83.90 | 628.84 |
+| SmartLLM HIP | 融合 | 8 | 76.78 | 8.20 | 6668.3 | 121.99 | 960.36 |
+| vLLM ROCm | 参考 | 8 | 73.61 | 6.55 | 6955.6 | 152.64 | 1201.45 |
+
+本轮补齐 QKV 合并、gate/up 合并 + SwiGLU、RMSNorm、残差 + RMSNorm、RoPE，以及跨层残差/归一化流水。HIP kernel 独立实现，不链接 vLLM 算子。合并权重通过原参数视图共享存储，保留检查点名称、形状和值。
+
+主矩阵中，融合后的 batch=1/4/8 总吞吐为 **199.52 / 615.91 / 960.36 tok/s**；vLLM 为 180.52 / 637.99 / 1201.45 tok/s。batch=4/8 相对本轮未融合路径分别约 1.54× / 1.53×。首组 batch=1 未融合耗时异常偏高，不将其 3.60× 比值作为可靠融合收益。
+
+**共享环境参考数据：** 其他任务占用大量显存，负载随时间变化。测试开始前等待显存恢复至约 74 GiB/卡空闲，再使用 GPU 0/1。追加 batch=1 核对中，旧 8cb2cfc 二进制、当前关闭融合、当前开启融合的 TPOT 中位数分别为 7.90 / 19.84 / 12.48 ms；旧二进制 TPOT P95 达 35.38 ms，候选版本也与主矩阵明显不同。追加数据独立保存，不与主矩阵合并，不剔除异常样本；不能据此将共享环境下的全部差异归因于融合。主矩阵 batch=8 未融合组另有 6/80 个正式请求的首 token 超过 1 秒，均保留在统计中。
+
+Qwen3-4B BF16，最大序列长度 2048，输入/输出各 512 tokens，贪心、忽略 EOS、关闭思考；batch/并发为 1/4/8，每组预热 3 轮、正式测量 10 轮。复用 910B 原始客户端和完整输入 IDs。主矩阵 507 次请求全部通过 512/512 校验，390 次计入统计。TTFT/TPOT 取请求中位数；TPOT=(请求耗时−TTFT)/511，Prefill=512000/TTFT(ms)，Output=1000/TPOT(ms)，总吞吐=输出 tokens 总数/各轮墙钟耗时之和。
+
+SmartLLM 使用同一新二进制，通过 `SMARTLLM_HIP_FUSION=0/1` 切换；每个 batch 按未融合、融合、vLLM 顺序独立启动并测量。vLLM 使用 `mode=0`、`FULL_DECODE_ONLY`、逐 batch 捕获，关闭 TorchCompile、prefix caching 和 chunked prefill。两边每卡有效 KV 容量均为 batch×2048 tokens，vLLM 另含一个 128-token 保留块。性能测量全程关闭 profiling。C++20、系统 Torch `2.16.0a0+rocm10.3.0a20261111`、vLLM `0.34.1rc1.dev0+g1a71c5098.rocm103`、仓库 ICU 78.3；attention 和 TP 通信实现未改变。
+
+33 项测试、50 次 HTTP 并发/取消/非法请求恢复验证及两次 profile 采集通过。FP32 32 步整模型 logits 最大误差为 6.00815e-5；BF16 单卡及 TP=2 的 32 步贪心 token 一致。融合后 BF16 批量 logits 不保证逐位相同，独立 Torch 合并参考的最小余弦相似度为 0.999393，batch=1/4/8 各 8 步贪心 token 全部一致；未融合路径保留严格参考检查。
+
+相同短请求、相同前向次数的 profile 中，GPU kernel 数由 29,646 降至 11,418（−61.5%），两边均为 864 个 RCCL kernel、8 次 graph launch。新 trace 含 1,740 次融合 RMSNorm、432 次 RoPE、432 次 SwiGLU，原拆分 pow/rsqrt kernel 不再出现。kernel 数量变化可确认融合生效，不能直接等同于端到端耗时的同比例变化。
+
+资料目录：`/root/liuyong/SmartLLM_Study/hip-fusion-20261213/`。主性能数据位于 `benchmark/run-20261213-060409/`，含 `comparison.csv`、`benefit.json`、`audit.json`、全部请求、GPU 快照及环境参数；追加核对位于 `benchmark/baseline-check/run-20261213-062147/`。参考生成器为 `reference_packed.py`，验证脚本为 `verify.sh`，profile 文件位于 `profile/session-*/trace.json`；启动脚本为 `start_hip_fused.sh`。
+
 # Perf(HTTP, AMD MI355X, Qwen3-4B, HIP graph)
 
 2026-12-13：TP=2，在服务器重建后的同一环境中复测 eager 与 graph。
