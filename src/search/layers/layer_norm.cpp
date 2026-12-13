@@ -8,6 +8,8 @@
 #include "layer_norm.h"
 #if USE_NPU
 #include <torch_npu/csrc/aten/CustomFunctions.h>
+#elif USE_HIP
+#include "hip/ops.h"
 #endif
   
 RMSNorm::RMSNorm(int hidden_size, float eps /*= 1e-6*/) {
@@ -28,6 +30,10 @@ torch::Tensor RMSNorm::forward(torch::Tensor x) {
       ));
   }
 #else
+#if USE_HIP
+  if (smartllm::hip_ops::enabled() && x.is_cuda())
+    return smartllm::hip_ops::rms_norm(x, _weight, _eps);
+#endif
 	auto input_dtype = x.dtype();
 	auto x_f32 = x.to(torch::kFloat32);
 	auto variance = x_f32.pow(2).mean(-1, true);

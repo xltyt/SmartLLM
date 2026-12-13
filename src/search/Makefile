@@ -8,6 +8,8 @@ CXX_STANDARD ?= $(if $(filter hip,$(MODE)),c++20,c++17)
 CUDA_VERSION ?= 12.2
 ROCM_HOME ?= $(if $(ROCM_PATH),$(ROCM_PATH),/opt/rocm)
 TORCH_CXX11_ABI ?= 1
+HIP_ARCH ?= gfx950
+HIPCC ?= $(ROCM_HOME)/bin/hipcc
 CANN_VERSION ?= 9.0.0
 CANN_HOME ?= $(if $(ASCEND_HOME_PATH),$(ASCEND_HOME_PATH),/usr/local/Ascend/ascend-toolkit/latest)
 PLATFORM ?= amd64
@@ -191,6 +193,10 @@ SOURCES += \
   main.cpp
 OBJS := $(addprefix $(OBJS_DIR)/,$(patsubst %.cpp,%.o,$(SOURCES)))
 OBJS := $(patsubst %.c,%.o,$(OBJS))
+ifeq ($(MODE),hip)
+  HIP_FUSION_OBJS := $(OBJS_DIR)/hip/ops.o $(OBJS_DIR)/hip/kernels.o
+  OBJS += $(HIP_FUSION_OBJS)
+endif
 
 OBJS_PB := \
     $(OBJS_DIR)/search.pb.o
@@ -256,6 +262,24 @@ test: \
 	$(TEST_DIR)/$(TEST_KV_CACHE_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) \
 	$(TEST_DIR)/test_token
+
+ifeq ($(MODE),hip)
+test: $(TEST_DIR)/test_hip_fusion
+
+$(OBJS_DIR)/hip/kernels.o: hip/kernels.hip hip/kernels.h
+	@mkdir -p $(dir $@)
+	$(HIPCC) -O3 -std=$(CXX_STANDARD) --offload-arch=$(HIP_ARCH) -ffp-contract=off -fPIC -c $< -o $@
+
+$(OBJS_DIR)/hip/ops.o: hip/ops.cpp hip/ops.h hip/kernels.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(TEST_DIR)/test_hip_fusion: $(OBJS_DIR)/hip/test_ops.o $(HIP_FUSION_OBJS) $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/kv_cache.o $(OBJS_DIR)/layers/layer_norm.o $(OBJS_DIR)/utils/model_utils.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -lgtest -lgtest_main
+
+$(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) $(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME) $(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME): $(HIP_FUSION_OBJS)
+$(OBJS_DIR)/layers/layer_norm.o $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/hip/test_ops.o: hip/ops.h
+endif
 
 $(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) : \
 	$(OBJS_DIR)/layers/test_layers.o \

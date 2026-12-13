@@ -9,7 +9,9 @@ make -C src
 HIP uses `USE_HIP` and ROCm LibTorch's `cuda:N` device names. BF16 weights
 and KV cache, eager inference, continuous batching and RCCL tensor parallelism
 are supported. Decode graph captures fixed token/position inputs and greedy
-argmax; prefill remains eager. Custom fused kernels are not implemented.
+argmax; prefill remains eager. HIP also supports QKV/gate-up packing, fused
+RMSNorm, residual-add/RMSNorm, SwiGLU and RoPE kernels, including the cross-layer
+residual/norm pipeline used by the NPU implementation.
 
 The validated amd0 setup uses C++20 and the installed ROCm Torch
 `2.16.0a0+rocm10.3.0a20261111`. It links the repository ICU 78.3 static
@@ -62,6 +64,23 @@ Use `--decode_graph=true` with the same single-device or TP command to enable
 HIP decode graphs. Startup captures batch sizes 1 through `max_batch_size`;
 requests replay the appropriate graph and keep their independent KV positions.
 Rank 0 returns token IDs, and other ranks retain the captured RCCL reductions.
+
+HIP fusion is enabled by default. Set `SMARTLLM_HIP_FUSION=0` before service
+startup to reproduce the original Torch path, including in graph mode. The
+setting is fixed for a process lifetime. Packed projection parameters share the
+packed storage, preserving checkpoint names, shapes and values.
+
+Native kernels are built with `$(ROCM_HOME)/bin/hipcc`; `HIPCC` can override the
+compiler and `HIP_ARCH` selects the target (`gfx950` by default for MI355X).
+The kernels support BF16/FP32 inference and use the current Torch HIP stream,
+including during graph capture. They do not depend on vLLM or Python extensions.
+
+Fusion validation keeps the original FP32 and unfused BF16 reference checks.
+Packed BF16 GEMMs can change rounding order, so fused BF16 checks use the
+existing end-to-end maximum-error bound, logits cosine similarity >= 0.999,
+and greedy-token comparisons. The independent Transformers packed reference
+uses ordinary Torch operators rather than these HIP kernels. Kernel-level
+checks also cover rounding, GQA/broadcast layouts and packed-storage values.
 
 # Perf(HTTP, AMD MI355X, Qwen3-4B, HIP graph)
 

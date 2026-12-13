@@ -11,6 +11,8 @@
 #endif
 #if USE_NPU
 #include <torch_npu/csrc/aten/CustomFunctions.h>
+#elif USE_HIP
+#include "hip/ops.h"
 #endif
 
 namespace {
@@ -130,6 +132,10 @@ inline std::pair<torch::Tensor, torch::Tensor> apply_rotary_pos_emb(
       return {q_embed, k_embed};
     }
 #else
+#if USE_HIP
+    if (smartllm::hip_ops::enabled() && query.is_cuda())
+      return smartllm::hip_ops::rotary(query, key, cos, sin);
+#endif
     // cos, sin 形状通常为 [batch, 1, seq_len, head_dim] 或 [1, 1, seq_len, head_dim]
     auto cos_view = cos.dim() == 3 ? cos.unsqueeze(1) : cos;
     auto sin_view = sin.dim() == 3 ? sin.unsqueeze(1) : sin;
@@ -364,10 +370,21 @@ WeightFilter Qwen3Attention::weight_filter(int tp_rank, int tp_size) {
 }
 
 void Qwen3Attention::prepare_fused_weights() {
-#if USE_NPU
+#if USE_NPU || USE_HIP
+#if USE_HIP
+  if (!smartllm::hip_ops::enabled() || !this->q_proj->weight.is_cuda()) return;
+#endif
   if (!_qkv_weight.defined()) {
     torch::NoGradGuard no_grad;
     _qkv_weight = torch::cat({this->q_proj->weight, this->k_proj->weight, this->v_proj->weight}, /*dim=*/0);
+#if USE_HIP
+    // Keep checkpoint parameter names/shapes while sharing packed storage.
+    // Retaining the original allocations would duplicate all QKV weights.
+    const int64_t q_rows = q_proj->weight.size(0), k_rows = k_proj->weight.size(0);
+    q_proj->weight.set_data(_qkv_weight.narrow(0, 0, q_rows));
+    k_proj->weight.set_data(_qkv_weight.narrow(0, q_rows, k_rows));
+    v_proj->weight.set_data(_qkv_weight.narrow(0, q_rows + k_rows, v_proj->weight.size(0)));
+#endif
   }
 #endif
 }
@@ -388,7 +405,10 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen3Attention::forward(
   torch::Tensor q_projected;
   torch::Tensor k_projected;
   torch::Tensor value_states;
-#if USE_NPU
+#if USE_NPU || USE_HIP
+#if USE_HIP
+  if (smartllm::hip_ops::enabled() && hidden_states.is_cuda())
+#endif
   {
     // auto q_projected = this->q_proj->forward(hidden_states).view(hidden_shape);
     // auto k_projected = this->k_proj->forward(hidden_states).view(hidden_shape);
@@ -410,7 +430,11 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen3Attention::forward(
     value_states = qkv_heads.narrow(/*dim=*/2, num_heads + num_kv_heads, num_kv_heads).transpose(1, 2);
 #endif
   }
-#else
+#endif
+#if !USE_NPU
+#if USE_HIP
+  else
+#endif
   {
     q_projected = this->q_proj->forward(hidden_states).view(hidden_shape);
     k_projected = this->k_proj->forward(hidden_states).view(hidden_shape);
@@ -529,15 +553,24 @@ Qwen3MLP::~Qwen3MLP() {
 }
 
 void Qwen3MLP::prepare_fused_weights() {
-#if USE_NPU
+#if USE_NPU || USE_HIP
+#if USE_HIP
+  if (!smartllm::hip_ops::enabled() || !this->gate_proj->weight.is_cuda()) return;
+#endif
   if (!_gate_up_weight.defined()) {
     torch::NoGradGuard no_grad;
     _gate_up_weight = torch::cat({this->gate_proj->weight, this->up_proj->weight}, /*dim=*/0);
+#if USE_HIP
+    const int64_t rows = gate_proj->weight.size(0);
+    gate_proj->weight.set_data(_gate_up_weight.narrow(0, 0, rows));
+    up_proj->weight.set_data(_gate_up_weight.narrow(0, rows, rows));
+#endif
   }
 #endif
 }
   
 torch::Tensor Qwen3MLP::forward(const torch::Tensor& x) {
+  torch::Tensor output;
 #if USE_NPU
   //{
   //  // auto fused = torch::cat({this->gate_proj(x), this->up_proj(x)}, /*dim=*/-1);
@@ -546,10 +579,19 @@ torch::Tensor Qwen3MLP::forward(const torch::Tensor& x) {
   //  return this->down_proj(at_npu::native::custom_ops::npu_swiglu(fused, /*dim=*/-1));
   //}
   auto fused = torch::linear(x, _gate_up_weight);
-  auto output = this->down_proj(at_npu::native::custom_ops::npu_swiglu(fused, /*dim=*/-1));
+  output = this->down_proj(at_npu::native::custom_ops::npu_swiglu(fused, /*dim=*/-1));
 #else
-  SiLUActivation silu;
-  auto output = this->down_proj(silu.forward(this->gate_proj(x)) * this->up_proj(x));
+#if USE_HIP
+  if (smartllm::hip_ops::enabled() && x.is_cuda()) {
+    auto fused = torch::linear(x, _gate_up_weight);
+    output = this->down_proj(smartllm::hip_ops::swiglu(fused));
+  }
+  else
+#endif
+  {
+    SiLUActivation silu;
+    output = this->down_proj(silu.forward(this->gate_proj(x)) * this->up_proj(x));
+  }
 #endif
   if (_mlp_tp && _mlp_tp->getSize() > 1) {
     std::vector<torch::Tensor> tensors{output};
@@ -592,7 +634,7 @@ Qwen3DecoderLayer::Qwen3DecoderLayer(
 Qwen3DecoderLayer::~Qwen3DecoderLayer() {
 }
 
-#if USE_NPU
+#if USE_NPU || USE_HIP
 std::pair<torch::Tensor, torch::Tensor> Qwen3DecoderLayer::forward_split(
   const torch::Tensor& residual,
   const torch::Tensor& normed,
@@ -613,6 +655,7 @@ std::pair<torch::Tensor, torch::Tensor> Qwen3DecoderLayer::forward_split(
     );
 
   torch::Tensor mlp_in, rstd, attn_residual;
+#if USE_NPU
   std::tie(mlp_in, rstd, attn_residual) =
     at_npu::native::custom_ops::npu_add_rms_norm(
       residual,
@@ -620,6 +663,11 @@ std::pair<torch::Tensor, torch::Tensor> Qwen3DecoderLayer::forward_split(
       this->post_attention_layernorm->get_weight(),
       this->post_attention_layernorm->get_eps()
       );
+#else
+  std::tie(mlp_in, attn_residual) = smartllm::hip_ops::add_rms_norm(
+      residual, attn_out, this->post_attention_layernorm->get_weight(),
+      this->post_attention_layernorm->get_eps());
+#endif
   return {this->mlp->forward(mlp_in), attn_residual};
 }
 #endif
@@ -632,7 +680,10 @@ torch::Tensor Qwen3DecoderLayer::forward(
   int layer_idx /*= -1*/,
   const DecodeContext* decode_context /*= nullptr*/
   ) {
-#if USE_NPU
+#if USE_NPU || USE_HIP
+#if USE_HIP
+  if (smartllm::hip_ops::enabled() && hidden_states.is_cuda()) {
+#endif
   auto normed = this->input_layernorm->forward(hidden_states);
   auto [mlp_out, attn_residual] = this->forward_split(
     hidden_states,
@@ -644,7 +695,11 @@ torch::Tensor Qwen3DecoderLayer::forward(
     decode_context
     );
   return attn_residual + mlp_out;
-#else
+#if USE_HIP
+  }
+#endif
+#endif
+#if !USE_NPU
   //uint64_t time_start = mycommon::getMilliTime();
   //LOG(INFO) << "Qwen3DecoderLayer::forward layer_norm Input [" << format_tensor(hidden_states) << "]";
   auto hidden_states_new = this->input_layernorm->forward(hidden_states);
@@ -934,7 +989,10 @@ torch::Tensor Qwen3Model::forward_hidden(
   }
   
   //time_start = mycommon::getMilliTime();
-#if USE_NPU
+#if USE_NPU || USE_HIP
+#if USE_HIP
+  if (smartllm::hip_ops::enabled() && hidden_states.is_cuda()) {
+#endif
   const int num_layers = this->layers->size();
   auto *first = (Qwen3DecoderLayer *)this->layers[0].get();
   torch::Tensor normed = first->input_layernorm->forward(hidden_states);
@@ -956,6 +1014,7 @@ torch::Tensor Qwen3Model::forward_hidden(
       next_norm = next->input_layernorm.get();
     }
     torch::Tensor rstd;
+#if USE_NPU
     std::tie(normed, rstd, hidden_states) =
       at_npu::native::custom_ops::npu_add_rms_norm(
         attn_residual,
@@ -963,11 +1022,19 @@ torch::Tensor Qwen3Model::forward_hidden(
         next_norm->get_weight(),
         next_norm->get_eps()
         );
+#else
+    std::tie(normed, hidden_states) = smartllm::hip_ops::add_rms_norm(
+        attn_residual, mlp_out, next_norm->get_weight(), next_norm->get_eps());
+#endif
   }
   // normed is RMSNorm(attn_residual + mlp_out). The last call uses the final norm,
   // so this is the tensor lm_head consumes.
   return normed;
-#else
+#if USE_HIP
+  }
+#endif
+#endif
+#if !USE_NPU
   for (int i = 0; i < this->layers->size(); i++) {
     Qwen3DecoderLayer *layer = (Qwen3DecoderLayer *)this->layers[i].get();
     hidden_states = layer->forward(

@@ -111,7 +111,7 @@ public:
     int layer_idx = -1,
     const DecodeContext* decode_context = nullptr
     );
-#if USE_NPU
+#if USE_NPU || USE_HIP
   // normed is the attention input. residual is the pre-norm stream.
   // Returns {mlp_out, attn_residual}. The caller fuses attn_residual + mlp_out
   // with the next RMSNorm.
