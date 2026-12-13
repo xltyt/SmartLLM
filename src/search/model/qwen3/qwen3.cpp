@@ -487,6 +487,27 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen3Attention::forward(
     attention_mask,
     _scaling
   );
+#elif USE_HIP
+  torch::Tensor attn_output, attn_weights;
+  if (smartllm::hip_ops::attention_enabled() && seq_len == 1 &&
+      (_head_dim == 64 || _head_dim == 128 || _head_dim == 256)) {
+    attn_output = smartllm::hip_ops::decode_attention(query_states, key_states, value_states,
+        decode_context ? decode_context->positions : torch::Tensor(), _scaling);
+    attn_output = attn_output.transpose(1, 2).contiguous();
+  }
+  else if (smartllm::hip_ops::attention_enabled() && seq_len > 1 &&
+           start_pos == 0 && key_states.size(2) == seq_len) {
+    // Full causal prefill has no cached prefix. ROCm LibTorch selects its
+    // fused SDPA backend, retaining GQA instead of materializing repeated K/V.
+    attn_output = at::scaled_dot_product_attention(query_states, key_states, value_states,
+        c10::nullopt, 0.0, true, _scaling, _num_key_value_groups > 1);
+    attn_output = attn_output.transpose(1, 2).contiguous();
+  }
+  else {
+    std::tie(attn_output, attn_weights) = eager_attention_forward(
+        query_states, key_states, value_states, _num_key_value_groups,
+        attention_mask, _scaling, 0.0, false);
+  }
 #else
   auto [attn_output, attn_weights] = eager_attention_forward(
     query_states,

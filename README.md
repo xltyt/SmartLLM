@@ -70,6 +70,14 @@ startup to reproduce the original Torch path, including in graph mode. The
 setting is fixed for a process lifetime. Packed projection parameters share the
 packed storage, preserving checkpoint names, shapes and values.
 
+HIP attention uses ROCm LibTorch SDPA for full causal prefill and native
+split-KV kernels for single-token decode. Decode reads each row's current
+position on device, supports GQA without expanding K/V, and skips future KV
+slots during graph replay. BF16 and FP32 heads of size 64/128/256 are supported;
+other decode head sizes and cached-prefix prefill retain the Torch path.
+Set `SMARTLLM_HIP_ATTENTION=0` to compare against the previous attention while
+keeping the other fusion kernels enabled. `SMARTLLM_HIP_FUSION=0` disables both.
+
 Native kernels are built with `$(ROCM_HOME)/bin/hipcc`; `HIPCC` can override the
 compiler and `HIP_ARCH` selects the target (`gfx950` by default for MI355X).
 The kernels support BF16/FP32 inference and use the current Torch HIP stream,

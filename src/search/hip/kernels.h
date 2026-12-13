@@ -17,4 +17,7 @@ hipError_t launch_rope(const void* query, const void* key, const void* cos,
                        const void* sin, void* query_output, void* key_output,
                        RopeLayout query_layout, RopeLayout key_layout,
                        int64_t cos_batch, DType dtype, hipStream_t stream);
+hipError_t launch_decode_attention(const void* query, const void* key, const void* value,
+    const int64_t* positions, int64_t position_count, void* output, float* partials,
+    RopeLayout q, RopeLayout k, RopeLayout v, float scale, DType dtype, hipStream_t stream);
 }

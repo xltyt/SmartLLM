@@ -34,6 +34,42 @@ bool enabled() {
   }();
   return value;
 }
+bool attention_enabled() {
+  static const bool value = [] {
+    const char* option = std::getenv("SMARTLLM_HIP_ATTENTION");
+    return !option || std::strcmp(option, "0") != 0;
+  }();
+  return enabled() && value;
+}
+torch::Tensor decode_attention(const torch::Tensor& query, const torch::Tensor& key,
+    const torch::Tensor& value, const torch::Tensor& positions, double scale) {
+  const auto type = dtype(query);
+  compatible(query, key); compatible(query, value);
+  const auto q = layout(query), k = layout(key), v = layout(value);
+  TORCH_CHECK(q.sequence == 1 && q.batch == k.batch && k.batch == v.batch &&
+              k.heads == v.heads && k.heads > 0 && q.heads % k.heads == 0 &&
+              k.sequence > 0 && k.sequence == v.sequence && q.dim == k.dim && k.dim == v.dim,
+              "Decode attention requires Q [B,Hq,1,D], matching K/V [B,Hkv,L,D], and complete GQA groups");
+  TORCH_CHECK(q.dim == 64 || q.dim == 128 || q.dim == 256,
+              "HIP decode attention supports head dimensions 64, 128 and 256");
+  TORCH_CHECK(scale > 0, "Decode attention scale must be positive");
+  const c10::DeviceGuard guard(query.device());
+  torch::Tensor p;
+  if (positions.defined()) {
+    TORCH_CHECK(positions.device() == query.device() && positions.scalar_type() == torch::kInt64 &&
+                positions.dim() == 1 && (positions.numel() == 1 || positions.numel() == q.batch),
+                "Decode positions must be device int64 [B] or [1]");
+    p = positions.contiguous();
+  }
+  auto output = torch::empty(query.sizes(), query.options());
+  auto partials = torch::empty({q.batch, q.heads, (k.sequence + 127) / 128, q.dim + 2},
+                               query.options().dtype(torch::kFloat32));
+  check(launch_decode_attention(query.data_ptr(), key.data_ptr(), value.data_ptr(),
+      p.defined() ? p.data_ptr<int64_t>() : nullptr, p.defined() ? p.numel() : 0,
+      output.data_ptr(), partials.data_ptr<float>(), q, k, v, float(scale), type,
+      c10::cuda::getCurrentCUDAStream(query.device().index()).stream()));
+  return output;
+}
 torch::Tensor rms_norm(const torch::Tensor& input, const torch::Tensor& weight, float eps) {
   const auto type = dtype(input);
   compatible(input, weight);

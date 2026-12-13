@@ -89,6 +89,114 @@ __global__ void rope_kernel(const T* query, const T* key, const T* cos, const T*
   }
 }
 
+// Split the key prefix into fixed-size tiles. Positions remain on device so
+// graph replay can change every row's effective length without a host readback.
+__device__ float warp_max(float value) {
+  for (int offset = warpSize / 2; offset; offset /= 2)
+    value = fmaxf(value, __shfl_down(value, offset));
+  return value;
+}
+template <bool Maximum>
+__device__ float block_reduce(float value, float* shared) {
+  const int lane = threadIdx.x % warpSize, warp = threadIdx.x / warpSize;
+  value = Maximum ? warp_max(value) : warp_sum(value);
+  if (!lane) shared[warp] = value;
+  __syncthreads();
+  if (!warp) {
+    value = lane < blockDim.x / warpSize ? shared[lane] : (Maximum ? -INFINITY : 0.f);
+    value = Maximum ? warp_max(value) : warp_sum(value);
+    if (!lane) shared[0] = value;
+  }
+  __syncthreads();
+  value = shared[0];
+  __syncthreads();
+  return value;
+}
+
+template <typename T, int D>
+__global__ void decode_attention_partial(const T* query, const T* key, const T* value,
+    const int64_t* positions, int64_t position_count, float* partials,
+    RopeLayout q, RopeLayout k, RopeLayout v, float scale, int parts) {
+  constexpr int Tile = 128, Group = 16;
+  const int batch = blockIdx.y, head = blockIdx.x, part = blockIdx.z;
+  const int kv_head = head / (q.heads / k.heads);
+  int64_t length = positions ? positions[position_count == 1 ? 0 : batch] + 1 : k.sequence;
+  length = length < 0 ? 0 : (length > k.sequence ? k.sequence : length);
+  float* out = partials + ((int64_t(batch) * q.heads + head) * parts + part) * (D + 2);
+  if (int64_t(part) * Tile >= length) {
+    if (threadIdx.x < D) out[threadIdx.x] = 0;
+    if (!threadIdx.x) { out[D] = -INFINITY; out[D + 1] = 0; }
+    return;
+  }
+  __shared__ float scores[Tile];
+  __shared__ float reductions[8];
+  const int lane = threadIdx.x % Group, group = threadIdx.x / Group;
+  const T* qrow = query + batch * q.batch_stride + head * q.head_stride;
+  const T* krow = key + batch * k.batch_stride + kv_head * k.head_stride;
+  const T* vrow = value + batch * v.batch_stride + kv_head * v.head_stride;
+  float qvalues[D / Group];
+  #pragma unroll
+  for (int d = 0; d < D / Group; ++d) qvalues[d] = float(qrow[lane + d * Group]);
+  for (int token = group; token < Tile; token += 256 / Group) {
+    const int64_t index = int64_t(part) * Tile + token;
+    float dot = 0;
+    if (index < length) {
+      #pragma unroll
+      for (int d = 0; d < D / Group; ++d)
+        dot = fmaf(qvalues[d], float(krow[index * k.sequence_stride + lane + d * Group]), dot);
+      #pragma unroll
+      for (int offset = Group / 2; offset; offset /= 2) dot += __shfl_down(dot, offset, Group);
+    }
+    if (!lane) scores[token] = index < length ? dot * scale : -INFINITY;
+  }
+  __syncthreads();
+  float maximum = threadIdx.x < Tile ? scores[threadIdx.x] : -INFINITY;
+  maximum = block_reduce<true>(maximum, reductions);
+  float weight = threadIdx.x < Tile ? expf(scores[threadIdx.x] - maximum) : 0;
+  if (threadIdx.x < Tile) scores[threadIdx.x] = weight;
+  float sum = block_reduce<false>(weight, reductions);
+  if (!threadIdx.x) { out[D] = maximum; out[D + 1] = sum; }
+  for (int d = threadIdx.x; d < D; d += blockDim.x) {
+    float numerator = 0;
+    const int count = int(length - int64_t(part) * Tile < Tile ? length - int64_t(part) * Tile : Tile);
+    for (int token = 0; token < count; ++token)
+      numerator = fmaf(scores[token], float(vrow[(int64_t(part) * Tile + token) * v.sequence_stride + d]), numerator);
+    out[d] = numerator;
+  }
+}
+
+template <typename T, int D>
+__global__ void decode_attention_merge(const float* partials, T* output, int heads, int parts) {
+  const int row = blockIdx.x;
+  const float* input = partials + int64_t(row) * parts * (D + 2);
+  float maximum = -INFINITY;
+  for (int p = 0; p < parts; ++p) maximum = fmaxf(maximum, input[p * (D + 2) + D]);
+  for (int d = threadIdx.x; d < D; d += blockDim.x) {
+    float numerator = 0, denominator = 0;
+    for (int p = 0; p < parts; ++p) {
+      const float sum = input[p * (D + 2) + D + 1];
+      if (sum > 0) {
+        const float factor = expf(input[p * (D + 2) + D] - maximum);
+        numerator = fmaf(input[p * (D + 2) + d], factor, numerator);
+        denominator = fmaf(sum, factor, denominator);
+      }
+    }
+    output[int64_t(row) * D + d] = T(denominator > 0 ? numerator / denominator : 0);
+  }
+}
+
+template <typename T, int D>
+void decode_attention(const void* query, const void* key, const void* value,
+    const int64_t* positions, int64_t position_count, void* output, float* partials,
+    RopeLayout q, RopeLayout k, RopeLayout v, float scale, hipStream_t stream) {
+  const int parts = (k.sequence + 127) / 128;
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(decode_attention_partial<T, D>), dim3(q.heads, q.batch, parts),
+      dim3(256), 0, stream, static_cast<const T*>(query), static_cast<const T*>(key),
+      static_cast<const T*>(value), positions, position_count, partials, q, k, v, scale, parts);
+  hipLaunchKernelGGL(HIP_KERNEL_NAME(decode_attention_merge<T, D>), dim3(q.batch * q.heads),
+      dim3(128), 0, stream, partials, static_cast<T*>(output), int(q.heads), parts);
+}
+
 template <typename T>
 void rms(const void* x, const void* residual, const void* weight, void* out, void* residual_out,
          int64_t rows, int64_t columns, float eps, hipStream_t stream) {
@@ -139,4 +247,16 @@ hipError_t launch_rope(const void* query, const void* key, const void* cos, cons
 #undef LAUNCH_ROPE
   return hipGetLastError();
 }
+hipError_t launch_decode_attention(const void* query, const void* key, const void* value,
+    const int64_t* positions, int64_t position_count, void* output, float* partials,
+    RopeLayout q, RopeLayout k, RopeLayout v, float scale, DType dtype, hipStream_t stream) {
+#define DECODE(T, D) decode_attention<T, D>(query, key, value, positions, position_count, output, partials, q, k, v, scale, stream)
+#define DISPATCH(T) switch (q.dim) { case 64: DECODE(T, 64); break; case 128: DECODE(T, 128); break; case 256: DECODE(T, 256); break; default: return hipErrorInvalidValue; }
+  if (dtype == DType::Float32) { DISPATCH(float); }
+  else { DISPATCH(hip_bfloat16); }
+#undef DISPATCH
+#undef DECODE
+  return hipGetLastError();
+}
+
 }

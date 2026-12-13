@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <torch/torch.h>
+#include <cmath>
 #include "ops.h"
 #include "model/qwen3/qwen3.h"
 
@@ -106,4 +107,49 @@ TEST(HipFusion, PackedWeightsShareStorageAndPreserveCheckpointValues) {
   const auto* packed = q.data_ptr();
   model.prepare_fused_weights();
   EXPECT_EQ(parameters[prefix + "self_attn.q_proj.weight"].data_ptr(), packed);
+}
+
+TEST(HipFusion, DecodeAttentionGQAUsesEachRowsValidPrefix) {
+  torch::NoGradGuard guard;
+  torch::manual_seed(321);
+  for (auto dtype : {torch::kFloat32, torch::kBFloat16}) {
+    auto options = torch::TensorOptions().dtype(dtype).device(torch::Device(torch::kCUDA, 0));
+    for (int batch : {1, 4, 8}) {
+      for (int dim : {64, 128, 256}) {
+        const int length = 2051;
+        auto q = torch::randn({batch, 2, 16, dim}, options).narrow(1, 1, 1).transpose(1, 2);
+        auto k = torch::randn({batch + 2, length, 4, dim}, options).narrow(0, 1, batch).transpose(1, 2);
+        auto v = torch::randn_like(k);
+        std::vector<int64_t> ends;
+        for (int b = 0; b < batch; ++b) ends.push_back(batch == 1 ? 2050 : (b * 293) % length);
+        auto positions = torch::tensor(ends, torch::TensorOptions().dtype(torch::kInt64)).to(options.device());
+        for (int b = 0; b < batch; ++b) {
+          k[b].narrow(1, ends[b] + 1, length - ends[b] - 1).fill_(NAN);
+          v[b].narrow(1, ends[b] + 1, length - ends[b] - 1).fill_(NAN);
+        }
+        auto actual = smartllm::hip_ops::decode_attention(q, k, v, positions, 1.0 / std::sqrt(double(dim)));
+        std::vector<torch::Tensor> rows;
+        for (int b = 0; b < batch; ++b) {
+          auto key = k[b].narrow(1, 0, ends[b] + 1).to(torch::kFloat32).repeat_interleave(4, 0);
+          auto value = v[b].narrow(1, 0, ends[b] + 1).to(torch::kFloat32).repeat_interleave(4, 0);
+          auto scores = torch::matmul(q[b].to(torch::kFloat32), key.transpose(1, 2)) / std::sqrt(double(dim));
+          rows.push_back(torch::matmul(torch::softmax(scores, -1), value));
+        }
+        close(actual, torch::stack(rows).to(dtype));
+      }
+    }
+  }
+}
+
+TEST(HipFusion, DecodeAttentionSupportsSharedLengthAndRejectsInvalidLayouts) {
+  torch::NoGradGuard guard;
+  auto options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::Device(torch::kCUDA, 0));
+  auto q = torch::randn({2, 4, 1, 128}, options);
+  auto k = torch::randn({2, 2, 129, 128}, options), v = torch::randn_like(k);
+  auto positions = torch::tensor({128}, torch::TensorOptions().dtype(torch::kInt64)).to(options.device());
+  close(smartllm::hip_ops::decode_attention(q, k, v, {}, .125),
+        smartllm::hip_ops::decode_attention(q, k, v, positions, .125));
+  EXPECT_THROW(smartllm::hip_ops::decode_attention(q, k, v, positions.cpu(), .125), c10::Error);
+  EXPECT_THROW(smartllm::hip_ops::decode_attention(q.narrow(1, 0, 3), k, v, positions, .125), c10::Error);
+  EXPECT_THROW(smartllm::hip_ops::decode_attention(q, k, v, positions, 0), c10::Error);
 }
