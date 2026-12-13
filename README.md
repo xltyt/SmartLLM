@@ -90,6 +90,38 @@ and greedy-token comparisons. The independent Transformers packed reference
 uses ordinary Torch operators rather than these HIP kernels. Kernel-level
 checks also cover rounding, GQA/broadcast layouts and packed-storage values.
 
+# Perf(HTTP, AMD MI355X, Qwen3-4B, HIP attention)
+
+2026-12-13：amd2，TP=2，prefill eager、decode graph。其他融合保持开启，对比旧 attention、新 attention 和 vLLM。
+
+| 实现 | Attention | Batch/并发 | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
+|------|------|------|------|------|------|------|------|
+| SmartLLM HIP | 旧路径 | 1 | 16.52 | 5.02 | 30998.1 | 199.28 | 198.35 |
+| SmartLLM HIP | 融合 | 1 | 15.21 | 4.16 | 33651.1 | 240.58 | 239.31 |
+| vLLM ROCm | 参考 | 1 | 21.25 | 5.44 | 24091.5 | 183.89 | 182.85 |
+| SmartLLM HIP | 旧路径 | 4 | 51.44 | 6.41 | 9952.9 | 156.10 | 615.93 |
+| SmartLLM HIP | 融合 | 4 | 46.12 | 4.94 | 11101.9 | 202.41 | 796.22 |
+| vLLM ROCm | 参考 | 4 | 48.35 | 6.11 | 10589.0 | 163.59 | 645.63 |
+| SmartLLM HIP | 旧路径 | 8 | 77.85 | 8.24 | 6576.7 | 121.31 | 938.14 |
+| SmartLLM HIP | 融合 | 8 | 68.69 | 6.03 | 7453.5 | 165.77 | 1299.70 |
+| vLLM ROCm | 参考 | 8 | 71.44 | 6.44 | 7166.4 | 155.18 | 1217.24 |
+
+**仅更换 attention：** batch=1/4/8 总吞吐相对同轮旧路径提升 **20.7% / 29.3% / 38.5%**，相对同轮 vLLM 高 **30.9% / 23.3% / 6.8%**。TPOT 相对旧路径降低 17.2% / 22.9% / 26.8%。通信仍为原有 RCCL，LM head、engine 调度和 KV 容量未改。
+
+Prefill 使用 ROCm LibTorch 的 Flash SDPA；decode 使用独立 HIP split-KV/GQA kernel，设备端读取各行位置，仅计算有效 KV 前缀，避免展开 GQA K/V 和对完整 2048 长度做无效 attention。`SMARTLLM_HIP_FUSION=1` 固定开启其他融合，使用同一二进制的 `SMARTLLM_HIP_ATTENTION=0/1` 对照。
+
+口径沿用 910B 客户端及完整输入 IDs：Qwen3-4B BF16，最大序列长度 2048，输入/输出各 512 tokens，贪心、忽略 EOS、关闭思考；每组预热 3 轮，正式测量 10 轮。507 次请求全部通过 512/512 校验，390 次计入正式统计，不剔除样本。TTFT/TPOT 为请求中位数，TPOT=(请求耗时−TTFT)/511；Prefill=512000/TTFT(ms)，Output=1000/TPOT(ms)，总吞吐=正式输出 tokens 总数/正式各轮墙钟时间之和。TTFT 含请求排队与批次准入，不等于纯 GPU prefill 时间。
+
+两边每卡有效 KV 容量均为 batch×2048 tokens；vLLM 使用 128-token block，另含一个保留块。两边 prefill 为 eager、decode 为 graph；vLLM `mode=0`、`FULL_DECODE_ONLY`，关闭 TorchCompile、prefix caching、chunked prefill；仍保留其默认 ROCM_ATTN 和自定义 all-reduce。所有正式性能采样关闭 profiling。C++20、系统 Torch `2.16.0a0+rocm10.3.0a20261111`、vLLM `0.34.1rc1.dev0+g1a71c5098.rocm103`、仓库 ICU 78.3。
+
+测试前确认 amd2 的 GPU 0/1 空闲。测试按每个 batch 的旧 attention、新 attention、vLLM 顺序独立启动。后台推理进程核对未发现外部推理进程变化；原始元数据中的短暂进程差异为本轮 vLLM worker，随后已退出。保留了 63 次 GPU 采样；其他卡有两次短时利用率活动，因此不将本轮称为整机独占结果。此前 amd0 满载共享环境中的部分结果另存，不与本表合并。
+
+31 项正确性/生命周期测试通过，amd2 另复核 7 项 kernel 测试；50 次 HTTP 并发、取消及非法请求恢复验证通过。FP32 32 步整模型 logits 最大误差 6.67572e-5；BF16 单卡及 TP=2 的 32 步贪心 token 一致，batch=1/4/8 的 8 步参考检查全部通过，最低 logits 余弦相似度为 0.999401。BF16 不保证逐位相同，保留原精度界限与关闭融合后的严格参考检查。
+
+同一短请求、相同 864 个 RCCL kernel 和 8 次 graph launch 的 profile 对照中，GPU kernel 数从 11418 降至 7962（−30.3%）；新 trace 含融合 prefill 和原生 decode attention。该计数来自短请求，不能直接作为 batch=8 端到端耗时占比。
+
+性能原始数据位于 **amd2** 的 `/root/liuyong/SmartLLM_Study/hip-attention-20261213/benchmark/run-20261213-130105/`，含 `comparison.csv`、`benefit.json`、`audit.json`、完整请求、命令、环境和 GPU 快照；正确性/profile 记录位于 **amd0** 同名实验目录。GitHub `SmartLLM_Study/hip` 归档分别保存为 `logs/hip-attention-20261213/benchmark-amd2/` 和 `validation-amd0/`。启动脚本为 `start_hip_attention.sh`。
+
 # Perf(HTTP, AMD MI355X, Qwen3-4B, HIP fusion)
 
 2026-12-13：TP=2，prefill eager、decode graph，对比同一二进制的未融合/融合路径及 vLLM。
