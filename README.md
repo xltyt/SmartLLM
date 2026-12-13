@@ -95,9 +95,11 @@ TTFT/TPOT 取请求中位数。TTFT 从发送 HTTP 请求计至首个非空 SSE 
 
 TPOT 的 P25–P75：SmartLLM 14.25–15.54 ms；vLLM 7.28–7.31 ms。
 
-版本：PyTorch `2.16.0a0+rocm10.3.0a20261111`，vLLM `0.34.1rc1.dev0+g1a71c5098.rocm103`。vLLM 对比进程设置 `TRITON_LIBHIP_PATH` 指向与 Torch 一致的 HIP 运行库。原始请求、启动命令、GPU 快照及汇总保存在 amd0 的 `/root/liuyong/SmartLLM_Study/hip-benchmark-20261212/run-20261212-105730`；复测脚本为 `/root/liuyong/SmartLLM_Study/hip-benchmark-20261212/benchmark.py`。
+本表测试版本：PyTorch `2.16.0a0+rocm10.3.0a20261111`，vLLM `0.34.1rc1.dev0+g1a71c5098.rocm103`。vLLM 对比进程设置 `TRITON_LIBHIP_PATH` 指向与 Torch 一致的 HIP 运行库。原始请求、启动命令、GPU 快照及汇总保存在 amd0 的 `/root/liuyong/SmartLLM_Study/hip-benchmark-20261212/run-20261212-105730`；复测脚本为 `/root/liuyong/SmartLLM_Study/hip-benchmark-20261212/benchmark.py`。
 
 # Perf(Qwen3-0.6B, 4070/910B2)
+
+单元测试性能记录。当前使用 `Qwen3RunnerCache.Perf`：读取 `test_runner.pt`，输入 20 tokens、生成 66 tokens，预热一次 prefill/decode 后测量 5 次，取平均值。TTFT 为同步后的 prefill 时间；decode 计时包含 66 次贪心取 token 和 65 次 decode，TPOT = decode 时间 / 66，Output = 66 / decode 时间，沿用单测口径，不包含 HTTP 服务开销。
 
 | Date | Content  | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) |
 |------|------|------|------|------|------|
@@ -112,30 +114,37 @@ TPOT 的 P25–P75：SmartLLM 14.25–15.54 ms；vLLM 7.28–7.31 ms。
 | 2026-11-11 | 融合: qkv融合的拷贝 | 18.4(性能波动) | 16.2 | 1087 | 61.9 |
 | 2026-11-20 | kv形状固定 | 17.6 | 13.5 | 1136.4 | 74.1 |
 | 2026-11-24 | decode支持graph | 18.6 | 8.4 | 1075.3 | 119.2 |
-| 2026-11-26 | graph + KV 按行更新，替换为 `npu_scatter_nd_update_` | 18.6 | 4.02 | 1075.3 | 249.06 |
-| **2026-12-04** | graph + continuous batching | 19.71 | 4.23 | - | 236.48 |
+| **2026-11-26** | 910B2 / CANN 9.0.0，graph + KV 按行更新，替换为 `npu_scatter_nd_update_` | 18.6 | 4.02 | 1075.3 | 249.06 |
 
-# Perf(HTTP, SmartLLM / vLLM-Ascend, 910B2, Qwen3-0.6B)
+单测在 NPU 服务器已加载 CANN 和项目运行库环境后执行：
+
+~~~bash
+cd arm/test/Qwen3-0.6B
+MODEL_NAME=Qwen3-0.6B OMP_NUM_THREADS=1 TASK_QUEUE_ENABLE=1 \
+  ../test_model_qwen3_npu_9.0.0 \
+  --gtest_filter=Qwen3RunnerCache.Perf --decode_graph=true --logtostderr=true
+~~~
+
+本次 graph 捕获 1 次、重放 326 次（预热 1 次 + 5 × 65），单测通过。原始日志与启动参数位于 NPU 服务器 `logs/scatter-row-unit-perf-20261126/`。
+
+# Perf(HTTP, SmartLLM / vLLM-Ascend, 910B2)
+
+统一配置：910B2（默认单卡，标注 TP=2 的记录使用双卡）、BF16、最大序列长度 2048、输入/输出各 512 tokens、贪心生成、忽略 EOS、关闭 profiling；prefill 使用 eager，decode 使用 graph。客户端在服务器本机通过 HTTP SSE 测量，batch 与并发相同。vLLM-Ascend 为 0.30.0，关闭 prefix caching 和 chunked prefill。
 
 | Date | Model | 实现 | 优化阶段 | Batch/并发 | CANN | 预热/测量（轮） | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
 |------|------|------|------|------|------|------|------|------|------|------|------|
 | 2026-11-26 | Qwen3-0.6B | SmartLLM | Graph 基线，KV 使用 `scatter_` | 1 | 9.0.0 | 2/5 | 23.19 | 8.62 | 22080.4 | 116.02 | — |
 | 2026-11-26 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 | 1 | 9.0.0 | 2/5 | 19.99 | 4.18 | 25615.2 | 239.42 | — |
 | 2026-11-26 | Qwen3-0.6B | vLLM-Ascend | Graph 参考基线 | 1 | 9.2.0 | 2/5 | 68.31 | 10.22 | 7495.1 | 97.83 | — |
-| 2026-12-04 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 + continuous batching | 1 | 9.0.0 | 3/10 | 19.71 | 4.23 | 25976.5 | 236.48 | 235.0 |
-| 2026-12-03 | Qwen3-0.6B | vLLM-Ascend | Graph + continuous batching | 1 | 9.2.0 | 3/10 | 66.52 | 10.42 | 7697.3 | 95.97 | 95.1 |
-| 2026-12-04 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 + continuous batching | 4 | 9.0.0 | 2×(3/10) | 44.10 | 5.89 | 11609.3 | 169.66 | 672.1 |
-| 2026-12-03 | Qwen3-0.6B | vLLM-Ascend | Graph + continuous batching | 4 | 9.2.0 | 3/10 | 124.09 | 10.50 | 4126.2 | 95.21 | 372.4 |
-| 2026-12-04 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 + continuous batching | 8 | 9.0.0 | 2×(3/10) | 56.87 | 7.16 | 9002.3 | 139.65 | 1103.0 |
-| 2026-12-03 | Qwen3-0.6B | vLLM-Ascend | Graph + continuous batching | 8 | 9.2.0 | 3/10 | 131.42 | 10.76 | 3895.9 | 92.97 | 727.9 |
-
-# Perf(HTTP, SmartLLM / vLLM-Ascend, 910B2, Qwen3-4B)
-
-| Date | Model | 实现 | 优化阶段 | Batch/并发 | CANN | 预热/测量（轮） | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
-|------|------|------|------|------|------|------|------|------|------|------|------|
 | 2026-11-26 | Qwen3-4B | SmartLLM | Graph 基线，KV 使用 `scatter_` | 1 | 9.0.0 | 2/3 | 38.19 | 17.01 | 13407.0 | 58.77 | — |
 | 2026-11-26 | Qwen3-4B | SmartLLM | Graph + scatter 按行更新 | 1 | 9.0.0 | 2/3 | 38.47 | 11.00 | 13308.4 | 90.91 | — |
 | 2026-11-25 | Qwen3-4B | vLLM-Ascend | Graph 参考基线 | 1 | 9.2.0 | 3/10 | 79.38 | 10.88 | 6450.0 | 91.95 | — |
+| 2026-12-04 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 + continuous batching（双队列） | 1 | 9.0.0 | 3/10 | 19.71 | 4.23 | 25976.5 | 236.48 | 235.0 |
+| 2026-12-03 | Qwen3-0.6B | vLLM-Ascend | Graph + continuous batching | 1 | 9.2.0 | 3/10 | 66.52 | 10.42 | 7697.3 | 95.97 | 95.1 |
+| 2026-12-04 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 + continuous batching（双队列） | 4 | 9.0.0 | 2×(3/10) | 44.10 | 5.89 | 11609.3 | 169.66 | 672.1 |
+| 2026-12-03 | Qwen3-0.6B | vLLM-Ascend | Graph + continuous batching | 4 | 9.2.0 | 3/10 | 124.09 | 10.50 | 4126.2 | 95.21 | 372.4 |
+| 2026-12-04 | Qwen3-0.6B | SmartLLM | Graph + scatter 按行更新 + continuous batching（双队列） | 8 | 9.0.0 | 2×(3/10) | 56.87 | 7.16 | 9002.3 | 139.65 | 1103.0 |
+| 2026-12-03 | Qwen3-0.6B | vLLM-Ascend | Graph + continuous batching | 8 | 9.2.0 | 3/10 | 131.42 | 10.76 | 3895.9 | 92.97 | 727.9 |
 | 2026-12-04 | Qwen3-4B | SmartLLM | Graph + scatter 按行更新 + continuous batching（双队列） | 1 | 9.0.0 | 3/10 | 38.71 | 10.97 | 13226.7 | 91.16 | 90.7 |
 | 2026-12-04 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching | 1 | 9.2.0 | 3/10 | 85.20 | 11.22 | 6009.3 | 89.12 | 88.1 |
 | 2026-12-04 | Qwen3-4B | SmartLLM | Graph + scatter 按行更新 + continuous batching（双队列） | 4 | 9.0.0 | 3/10 | 113.35 | 13.08 | 4516.9 | 76.45 | 301.3 |
@@ -148,8 +157,56 @@ TPOT 的 P25–P75：SmartLLM 14.25–15.54 ms；vLLM 7.28–7.31 ms。
 | 2026-12-11 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching + TP=2 | 4 | 9.2.0 | 3/10 | 171.82 | 11.18 | 2979.8 | 89.41 | 347.9 |
 | 2026-12-11 | Qwen3-4B | SmartLLM | Graph + continuous batching + TP=2 | 8 | 9.0.0 | 3/10 | 198.88 | 12.39 | 2574.5 | 80.73 | 627.1 |
 | 2026-12-11 | Qwen3-4B | vLLM-Ascend | Graph + continuous batching + TP=2 | 8 | 9.2.0 | 3/10 | 257.75 | 12.65 | 1986.4 | 79.08 | 608.4 |
-| 2026-12-11 | Qwen3-4B | SmartLLM | argmax放到Graph + rank0 token id输出 + TP=2 | 1 | 9.0.0 | 3/10 | 38.81 | 9.08 | 13192.6 | 110.15 | 109.4 |
-| 2026-12-11 | Qwen3-4B | SmartLLM | argmax放到Graph + rank0 token id输出 + TP=2 | 4 | 9.0.0 | 3/10 | 108.87 | 11.25 | 4703.0 | 88.92 | 349.3 |
-| 2026-12-11 | Qwen3-4B | SmartLLM | argmax放到Graph + rank0 token id输出 + TP=2 | 8 | 9.0.0 | 3/10 | 198.18 | 12.20 | 2583.5 | 81.98 | 637.4 |
+| 2026-12-11 | Qwen3-4B | SmartLLM | Graph 内 argmax + token ID 输出 + TP=2 | 1 | 9.0.0 | 3/10 | 38.81 | 9.08 | 13192.6 | 110.15 | 109.4 |
+| 2026-12-11 | Qwen3-4B | SmartLLM | Graph 内 argmax + token ID 输出 + TP=2 | 4 | 9.0.0 | 3/10 | 108.87 | 11.25 | 4703.0 | 88.92 | 349.3 |
+| 2026-12-11 | Qwen3-4B | SmartLLM | Graph 内 argmax + token ID 输出 + TP=2 | 8 | 9.0.0 | 3/10 | 198.18 | 12.20 | 2583.5 | 81.98 | 637.4 |
 
-2026-12-11：同机同双卡 910B2，TP=2，BF16，最大序列长度 2048，输入/输出各 512 tokens，贪心生成、忽略 EOS、关闭 profiling；decode graph，vLLM 关闭 prefix caching 和 chunked prefill。TTFT/TPOT 取请求中位数；总输出吞吐包含 prefill 和 HTTP 开销
+TTFT、TPOT 取请求中位数；TTFT 计至首个非空文本事件，TPOT = (请求耗时 − TTFT) / 511。Prefill = 512000 / TTFT(ms)，Output = 1000 / TPOT(ms)，均为单请求口径；总输出吞吐 = 总输出 tokens / 各轮墙钟耗时之和，包含 prefill 和 HTTP 开销。折算使用未舍入值，历史未统计项记为“—”。每轮包含 batch 个请求；`2×(3/10)` 表示两次独立测试各预热 3 轮、测量 10 轮，合并统计。
+
+12 月 11 日新增 Qwen3-4B、TP=2 对比：同机同双卡 910B2、同驱动 26.1.1；两者 CANN 版本不同，不作完全同软件环境的加速比比较。均为等长请求同时提交的固定并发测试。
+
+同日新增 Graph 内 argmax + token ID 输出：与上一轮 TP=2 配置相同，并用上一轮旧二进制按 batch 1/4/8 顺序进行 before/after 复测，每组均预热 3 轮、测量 10 轮。相对上一轮总吞吐分别 +1.3%/+0.4%/+1.6%，本轮 A/B 为 +1.9%/+0.6%/+1.3%，属于小幅改善。原始数据及复现脚本见 `graph-sampling-4b-20261211/`（`comparison.csv`）。
+
+原始数据位于服务器 `/sharedata/liuyong1/SmartLLM_Study/logs/`：12 月 11 日 TP=2 数据及复现脚本见 `qwen3-4b-tp2-graph-20261211/`（`comparison.csv`）；12 月 4 日 SmartLLM 见 `two-queues-fixed-batch-ab-20261204/comparison-final.csv`，vLLM 见 `fixed-batch-1-4-8-20261203/comparison.csv`；历史数据见 `scatter-row-qwen3-0.6b-recheck-20261126/`、`scatter-row-validation-20261126/` 和 `benchmark-qwen3-4b-b1-20261125/`。
+
+# Profile (NPU)
+
+启动服务时配置采集目录，例如：
+
+~~~bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+
+./arm/bin/llm_service_arm_npu_9.0.0 \
+  --model_path=/sharedata/liuyong/models/Qwen3-0.6B \
+  --device=npu:0 --max_seq_len=2048 --decode_graph=true \
+  --profile_dir=logs/profile
+~~~
+
+默认不启用 profiling，仅支持 NPU。开始采集、发送推理请求，然后停止：
+
+~~~bash
+curl -X POST http://127.0.0.1:28800/start_profile
+curl -N http://127.0.0.1:28800/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"介绍一下人工智能","max_tokens":128,"stream":true,"ignore_eos":true}'
+curl -X POST http://127.0.0.1:28800/stop_profile
+~~~
+
+开始、停止操作按 engine 队列顺序执行。停止会等待排在前面的推理、NPU 同步和采集收尾，完成后返回 HTTP 200。服务只生成原始采集数据，不调用 msprof。成功响应的 `data` 为本轮 session 的绝对路径，例如：
+
+~~~json
+{"status":0,"data":"/path/to/logs/profile/session-ABC123"}
+~~~
+
+停止后在服务器上手动导出：
+
+~~~bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+msprof --export=on --output=/path/to/logs/profile/session-ABC123
+~~~
+
+`--output` 使用停止接口返回的目录，也可直接指定其中的 `PROF_*` 目录。结果生成在 `PROF_*/mindstudio_profiler_output/`，包含算子 CSV 和时间线 JSON。如需指定 Python，可在手动命令中增加 `--python-path=/path/to/python`。
+
+每轮使用独立的 `session-*/PROF_*` 目录，可重复开始、停止。两个接口只接受 POST，否则返回 405；未配置采集目录、重复开始或未开始就停止返回 400。
+
+`profile_dir` 的相对路径以服务工作目录为准。Profiling 会影响性能，基准测速时应关闭采集。
