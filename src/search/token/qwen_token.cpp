@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.09.23 11:25:54
+ * Last modified: 2026.12.14 19:31:00
  *
 \****************************************************/
 
@@ -10,13 +10,25 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
-#include <iomanip>
-#include <sstream>
 #include <glog/logging.h>
-#include <file_utils.h>
-#include <common.h>
+#include <string_utils.h>
+#include <unicode/uchar.h>
+#include <unicode/utf8.h>
 
 QwenToken::QwenToken(const std::string& dir, int max_slots) {
+  std::string tokenizer_file = dir + "/tokenizer.json";
+  std::string pattern;
+  CoreBPE::StringMap<size_t> special_tokens;
+  CoreBPE::HashMap<size_t, std::vector<uint8_t>> decode_only;
+  auto ranks = CoreBPE::data_gym_to_mergeable_bpe_ranks(tokenizer_file, pattern, special_tokens, decode_only);
+  int n_vocab = ranks.size() + decode_only.size() + special_tokens.size();
+  for (const auto* name : {"<|endoftext|>", "<|im_end|>"}) {
+    auto it = special_tokens.find(name);
+    if (it != special_tokens.end()) {
+      _eos_token_ids.push_back(it->second);
+    }
+  }
+
   std::ifstream generation_file(dir + "/generation_config.json");
   if (generation_file.is_open()) {
     const auto generation = nlohmann::json::parse(generation_file);
@@ -36,7 +48,10 @@ QwenToken::QwenToken(const std::string& dir, int max_slots) {
   // Standalone tokenizer callers may only have tokenizer.json.
   std::ifstream config_file(dir + "/config.json");
   if (config_file.is_open()) {
-    const auto vocab_size = nlohmann::json::parse(config_file).at("vocab_size").get<int64_t>();
+    const auto config = nlohmann::json::parse(config_file);
+    const auto& text = config.contains("text_config") ? config.at("text_config") : config;
+    _trim_prompt = config.value("model_type", std::string()) == "qwen3_5";
+    const auto vocab_size = text.at("vocab_size").get<int64_t>();
     for (int64_t id : _eos_token_ids) {
       if (id < 0 || id >= vocab_size) {
         throw std::invalid_argument("EOS token is outside the vocabulary");
@@ -44,46 +59,15 @@ QwenToken::QwenToken(const std::string& dir, int max_slots) {
     }
   }
 
-  std::string tokenizer_file = dir + "/tokenizer.json";
-  auto ranks = CoreBPE::data_gym_to_mergeable_bpe_ranks(tokenizer_file);
-  int n_vocab = ranks.size();
-
-  std::vector<std::string> specials;
-  CoreBPE::StringMap<size_t> special_tokens;
-  {
-		std::string json_content = mycommon::file_read(tokenizer_file);
-    rapidjson::Document doc; 
-    rapidjson::ParseResult ok = doc.Parse(json_content.c_str());
-    if (ok && doc.IsObject()) {
-      if (doc.HasMember("added_tokens") && doc["added_tokens"].IsArray()) {
-        for (int j = 0; j < doc["added_tokens"].Size(); j++) {
-          rapidjson::Value& json_add_token = doc["added_tokens"][j];
-          if (json_add_token.IsObject()) {
-            int token_id = GET_JSON_INT(json_add_token, "id", -1);
-            std::string token_content = GET_JSON_STRING(json_add_token, "content", "");
-            bool token_special = GET_JSON_BOOL(json_add_token, "special", false);
-            if (-1 == token_id) {
-              LOG(WARNING) << "data_gym_to_mergeable_bpe_ranks Load AddToken[" << j << "] Id Empty";
-              continue;
-            }
-            //if (!token_special) {
-            //  continue;
-            //}
-            special_tokens[token_content] = token_id;
-            n_vocab++;
-          }
-        }
-      }
-    }
-  }
   LOG(INFO) << "Special Len[" << special_tokens.size() << "] Vocab Count[" << n_vocab << "]";
   _encoding = new TikTokenEncoding(
     "Qwen",
-    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    pattern,
     ranks,
     special_tokens,
     n_vocab,
-    max_slots
+    max_slots,
+    decode_only
     );
 }
 
@@ -92,8 +76,20 @@ QwenToken::~QwenToken() {
 }
 
 std::string QwenToken::format_prompt(const std::string& prompt) const {
-  // Qwen3 single-turn chat, enable_thinking=false.
-  return "<|im_start|>user\n" + prompt +
+  // Single-turn chat, enable_thinking=false. Qwen3.8 trims user content.
+  size_t first = 0, last = prompt.size();
+  if (_trim_prompt) {
+    first = prompt.size();
+    for (size_t i = 0; i < prompt.size();) {
+      const size_t pos = i;
+      UChar32 c;
+      U8_NEXT(prompt.data(), i, prompt.size(), c);
+      if (u_isUWhiteSpace(c) || (c >= 0x1c && c <= 0x1f)) continue;
+      if (first == prompt.size()) first = pos;
+      last = i;
+    }
+  }
+  return "<|im_start|>user\n" + prompt.substr(first, last - first) +
     "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 }
 
@@ -105,7 +101,7 @@ std::vector<size_t> QwenToken::encode(
   const std::string& text
   ) {
   return _encoding->encode(
-	  text,
+    mycommon::utf8_normalize(text),
     std::unordered_set<std::string>({"all"}),
     std::unordered_set<std::string>({"all"})
     );

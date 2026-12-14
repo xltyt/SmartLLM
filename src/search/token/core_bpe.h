@@ -10,6 +10,7 @@
 
 #include <vector>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #define PCRE2_CODE_UNIT_WIDTH 8
@@ -83,7 +84,10 @@ public:
     );
   // Qwen
   static HashMap<std::vector<uint8_t>, size_t> data_gym_to_mergeable_bpe_ranks(
-    const std::string& tokenizer_file
+    const std::string& tokenizer_file,
+    std::string& pat_str,
+    StringMap<size_t>& special_tokens,
+    HashMap<size_t, std::vector<uint8_t>>& decode_only
     );
   // cl100k_base / whisper
   //static HashMap<std::vector<uint8_t>, size_t> load_tiktoken_bpe(const std::string& tiktoken_bpe_file);
@@ -93,7 +97,8 @@ public:
     const HashMap<std::vector<uint8_t>, size_t>& encoder,
     const StringMap<size_t>& special_tokens_encoder,
     const std::string& pattern,
-    int max_slots = 128
+    int max_slots = 128,
+    const HashMap<size_t, std::vector<uint8_t>>& decode_only = {}
     );
   virtual ~CoreBPE();
     

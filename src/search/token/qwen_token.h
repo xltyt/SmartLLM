@@ -29,7 +29,8 @@ protected:
   TikTokenEncoding *_encoding = NULL;
 
 private:
-  std::vector<int64_t> _eos_token_ids{151643, 151645};
+  std::vector<int64_t> _eos_token_ids;
+  bool _trim_prompt = false;
 };
 
 #endif

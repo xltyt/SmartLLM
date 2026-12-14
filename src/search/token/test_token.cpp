@@ -271,7 +271,10 @@ TEST(Token, TikTokenEncodingR50K) {
 
 TEST(Token, Load) {
   // Qwen3
-  auto mergeable_ranks = CoreBPE::data_gym_to_mergeable_bpe_ranks("/data/Qwen3-0.6B/tokenizer.json");
+  std::string pattern;
+  CoreBPE::StringMap<size_t> special_tokens;
+  CoreBPE::HashMap<size_t, std::vector<uint8_t>> decode_only;
+  auto mergeable_ranks = CoreBPE::data_gym_to_mergeable_bpe_ranks("/data/Qwen3-0.6B/tokenizer.json", pattern, special_tokens, decode_only);
   LOG(INFO) << "Convert BPE Finished, Len[" << mergeable_ranks.size() << "]";
 }
 

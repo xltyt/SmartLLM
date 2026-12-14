@@ -14,7 +14,8 @@ TikTokenEncoding::TikTokenEncoding(
   const CoreBPE::HashMap<std::vector<uint8_t>, size_t>& mergeable_ranks,
   const CoreBPE::StringMap<size_t>& special_tokens,
   const std::optional<size_t>& explicit_n_vocab,
-  int max_slots
+  int max_slots,
+  const CoreBPE::HashMap<size_t, std::vector<uint8_t>>& decode_only
   ) {
   LOG(INFO) << "TikTokenEncoding::TikTokenEncoding Init";
   
@@ -43,7 +44,7 @@ TikTokenEncoding::TikTokenEncoding(
   //    assert len(mergeable_ranks) + len(special_tokens) == explicit_n_vocab
   //    assert self.max_token_value == explicit_n_vocab - 1
 
-  _core_bpe = new CoreBPE(mergeable_ranks, special_tokens, pat_str, max_slots);
+  _core_bpe = new CoreBPE(mergeable_ranks, special_tokens, pat_str, max_slots, decode_only);
 }
 
 TikTokenEncoding::~TikTokenEncoding() {

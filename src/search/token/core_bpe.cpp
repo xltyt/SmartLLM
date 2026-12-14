@@ -1,7 +1,7 @@
 /****************************************************\
  *
  * Copyright (C) 2019 All Rights Reserved
- * Last modified: 2026.12.03 20:36:00
+ * Last modified: 2026.12.14 19:17:43
  *
 \****************************************************/
 
@@ -509,7 +509,10 @@ CoreBPE::HashMap<std::vector<uint8_t>, size_t> CoreBPE::data_gym_to_mergeable_bp
 }
   
 CoreBPE::HashMap<std::vector<uint8_t>, size_t> CoreBPE::data_gym_to_mergeable_bpe_ranks(
-  const std::string& tokenizer_file
+  const std::string& tokenizer_file,
+  std::string& pat_str,
+  StringMap<size_t>& special_tokens,
+  HashMap<size_t, std::vector<uint8_t>>& decode_only
   ) {
   
   // NB: do not add caching to this function
@@ -557,6 +560,7 @@ CoreBPE::HashMap<std::vector<uint8_t>, size_t> CoreBPE::data_gym_to_mergeable_bp
     return decoded;
   };
   
+  special_tokens.clear();
   std::string pattern;
   std::vector<std::pair<std::string, std::string>> bpe_merges;
   CoreBPE::HashMap<std::vector<uint8_t>, size_t> encoder_json_loaded;
@@ -576,6 +580,7 @@ CoreBPE::HashMap<std::vector<uint8_t>, size_t> CoreBPE::data_gym_to_mergeable_bp
               LOG(WARNING) << "data_gym_to_mergeable_bpe_ranks Load AddToken[" << j << "] Id Empty";
               continue;
             }
+            special_tokens[token_content] = token_id;
           }
         }
       }
@@ -621,6 +626,17 @@ CoreBPE::HashMap<std::vector<uint8_t>, size_t> CoreBPE::data_gym_to_mergeable_bp
                 json_merge[1].IsString()) {
               bpe_merges.emplace_back(json_merge[0].GetString(), json_merge[1].GetString());
             }
+            else if (json_merge.IsString()) {
+              std::string pair = json_merge.GetString();
+              auto split = pair.find(' ');
+              if (split == std::string::npos || !split || split + 1 == pair.size()) {
+                throw std::runtime_error("Invalid BPE merge pair");
+              }
+              bpe_merges.emplace_back(pair.substr(0, split), pair.substr(split + 1));
+            }
+            else {
+              throw std::runtime_error("Invalid BPE merge pair");
+            }
           }
         }
       }
@@ -640,6 +656,9 @@ CoreBPE::HashMap<std::vector<uint8_t>, size_t> CoreBPE::data_gym_to_mergeable_bp
   // add the single byte tokens
   CoreBPE::HashMap<std::vector<uint8_t>, size_t> bpe_ranks;
   for (size_t i = 0; i < rank_to_intbyte.size(); i++) {
+    if (encoder_json_loaded.at({rank_to_intbyte[i]}) != i) {
+      throw std::runtime_error("Invalid BPE byte vocabulary");
+    }
     bpe_ranks[{rank_to_intbyte[i]}] = static_cast<size_t>(i);
   }
     
@@ -649,15 +668,27 @@ CoreBPE::HashMap<std::vector<uint8_t>, size_t> CoreBPE::data_gym_to_mergeable_bp
     std::vector<uint8_t> first_decoded = decode_data_gym(merge.first);
     std::vector<uint8_t> second_decoded = decode_data_gym(merge.second);
     first_decoded.insert(first_decoded.end(), second_decoded.begin(), second_decoded.end());
-    bpe_ranks[first_decoded] = n;
-    n++;
+    // Qwen3.8 token IDs increase in merge order but may have gaps.
+    size_t id = encoder_json_loaded.at(first_decoded);
+    if (merge.first.empty() || merge.second.empty() || id < static_cast<size_t>(n)) {
+      throw std::runtime_error("BPE token IDs must increase in merge order");
+    }
+    bpe_ranks[first_decoded] = id;
+    n = id + 1;
   }
   LOG(INFO) << "BPE Len[" << bpe_ranks.size() << "]";
   
   LOG(INFO) << "Encoder Len[" << encoder_json_loaded.size() << "]";
 
-  if (bpe_ranks != encoder_json_loaded) {
-    throw std::runtime_error("BPE ranks do not match encoder.json");
+  pat_str = std::move(pattern);
+  // Qwen3.8 has vocab entries with no merge. Only the decoder may use them.
+  decode_only.clear();
+  if (bpe_ranks.size() != encoder_json_loaded.size()) {
+    for (const auto& [bytes, id] : encoder_json_loaded) {
+      if (!bpe_ranks.contains(bytes)) {
+        decode_only.emplace(id, bytes);
+      }
+    }
   }
   return bpe_ranks;
 }
@@ -688,8 +719,11 @@ CoreBPE::CoreBPE(
   const HashMap<std::vector<uint8_t>, size_t>& encoder,
   const StringMap<size_t>& special_tokens_encoder,
   const std::string& pattern,
-  int max_slots
-  ) : _slot(max_slots) {
+  int max_slots,
+  const HashMap<size_t, std::vector<uint8_t>>& decode_only
+  ) : 
+  _decoder(decode_only),
+  _slot(max_slots) {
   for (auto _ : encoder) {
     _encoder[std::string(_.first.begin(), _.first.end())] = _.second;
   }
