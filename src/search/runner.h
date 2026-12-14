@@ -10,7 +10,8 @@
 #include <functional>
 #include <mutex>
 #include <thread>
-#include "model/qwen3/qwen3.h"
+#include "model/model.h"
+#include "kv_cache.h"
 #include "graph.h"
 
 // Fixed KV slots, serialized calls on one execution stream. The caller initializes
@@ -110,7 +111,7 @@ private:
   int64_t _batch_size = 1;
   // Destruction order: graph first, then model, then KV cache.
   std::unique_ptr<KVCache> _kv_cache;
-  std::unique_ptr<Qwen3ForCausalLM> _model;
+  std::unique_ptr<LanguageModel> _model;
   torch::Tensor _decode_token;
   torch::Tensor _decode_position;
   // Each graph keeps fixed IO and shares the same preallocated KV storage.

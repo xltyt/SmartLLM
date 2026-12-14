@@ -103,7 +103,7 @@ TEST_F(GraphTest, MatchesEagerAcrossPositionsAndStaleCacheTail) {
   }
 #if USE_NPU
   if (FLAGS_decode_graph) {
-    DecodeGraph graph(model, 32);
+    DecodeGraph graph(model, 32, 64);
     EXPECT_THROW(graph.forward(1, -1), c10::Error);
     EXPECT_THROW(graph.forward(1, 32), c10::Error);
     EXPECT_THROW(graph.forward(64, 3), c10::Error);
@@ -132,7 +132,7 @@ TEST_F(GraphTest, MatchesEagerAcrossPositionsAndStaleCacheTail) {
   }
 #else
   EXPECT_FALSE(DecodeGraph::supported());
-  EXPECT_THROW(DecodeGraph(model, 32), c10::Error);
+  EXPECT_THROW(DecodeGraph(model, 32, 64), c10::Error);
 #endif
   EXPECT_EQ(frequency_address, model.named_buffers()["model.rotary_emb.inv_freq"].data_ptr());
 }
@@ -195,7 +195,7 @@ TEST_F(GraphBatchTest, GraphMatchesStaticDecodeAcrossIndependentPositions) {
     auto positions = torch::tensor({1 + step, 5 + step}, options);
     expected.push_back(batch->forward_static_decode(ids, DecodeContext{positions, 32}).clone());
   }
-  DecodeGraph graph(*batch, 32, 2);
+  DecodeGraph graph(*batch, 32, 64, 2);
   EXPECT_THROW(graph.forward(1, 1), c10::Error);
   EXPECT_THROW(graph.forward(std::vector<int64_t>{1, 2}, std::vector<int64_t>{1}), c10::Error);
   EXPECT_THROW(graph.forward(std::vector<int64_t>{1, 2}, std::vector<int64_t>{1, 32}), c10::Error);
@@ -239,7 +239,7 @@ TEST_F(GraphBatchTest, TokenOutputsMatchArgmaxAndSurviveReplay) {
     auto positions = torch::tensor({1 + step, 5 + step}, options);
     expected.push_back(torch::argmax(batch->forward_static_decode(ids, DecodeContext{positions, 32}), -1).cpu());
   }
-  DecodeGraph graph(*batch, 32, 2, DecodeGraph::Output::TokenIds);
+  DecodeGraph graph(*batch, 32, 64, 2, DecodeGraph::Output::TokenIds);
   std::vector<torch::Tensor> retained;
   for (int run = 0; run < 2; ++run) {
     if (run == 1) {
@@ -264,7 +264,7 @@ TEST_F(GraphBatchTest, TokenOutputsMatchArgmaxAndSurviveReplay) {
   }
   EXPECT_EQ(graph.capture_count(), 1);
   EXPECT_EQ(graph.replay_count(), 54);
-  DecodeGraph discard(*batch, 32, 2, DecodeGraph::Output::Discard);
+  DecodeGraph discard(*batch, 32, 64, 2, DecodeGraph::Output::Discard);
   (void)batch->forward(prompts);
   EXPECT_FALSE(discard.forward(std::vector<int64_t>{3, 16}, std::vector<int64_t>{1, 5}).defined());
   EXPECT_FALSE(discard.forward(std::vector<int64_t>{10, 23}, std::vector<int64_t>{2, 6}).defined());

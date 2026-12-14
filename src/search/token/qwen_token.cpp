@@ -6,6 +6,10 @@
 \****************************************************/
 
 #include "qwen_token.h"
+#include <algorithm>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <iomanip>
 #include <sstream>
 #include <glog/logging.h>
@@ -13,6 +17,33 @@
 #include <common.h>
 
 QwenToken::QwenToken(const std::string& dir, int max_slots) {
+  std::ifstream generation_file(dir + "/generation_config.json");
+  if (generation_file.is_open()) {
+    const auto generation = nlohmann::json::parse(generation_file);
+    const auto eos = generation.find("eos_token_id");
+    if (eos != generation.end() && !eos->is_null()) {
+      if (eos->is_number_integer()) {
+        _eos_token_ids = {eos->get<int64_t>()};
+      }
+      else if (eos->is_array()) {
+        _eos_token_ids = eos->get<std::vector<int64_t>>();
+      }
+      else {
+        throw std::invalid_argument("eos_token_id must be an integer or array");
+      }
+    }
+  }
+  // Standalone tokenizer callers may only have tokenizer.json.
+  std::ifstream config_file(dir + "/config.json");
+  if (config_file.is_open()) {
+    const auto vocab_size = nlohmann::json::parse(config_file).at("vocab_size").get<int64_t>();
+    for (int64_t id : _eos_token_ids) {
+      if (id < 0 || id >= vocab_size) {
+        throw std::invalid_argument("EOS token is outside the vocabulary");
+      }
+    }
+  }
+
   std::string tokenizer_file = dir + "/tokenizer.json";
   auto ranks = CoreBPE::data_gym_to_mergeable_bpe_ranks(tokenizer_file);
   int n_vocab = ranks.size();
@@ -58,6 +89,16 @@ QwenToken::QwenToken(const std::string& dir, int max_slots) {
 
 QwenToken::~QwenToken() {
   delete _encoding;
+}
+
+std::string QwenToken::format_prompt(const std::string& prompt) const {
+  // Qwen3 single-turn chat, enable_thinking=false.
+  return "<|im_start|>user\n" + prompt +
+    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+}
+
+bool QwenToken::is_eos(int64_t token_id) const {
+  return std::find(_eos_token_ids.begin(), _eos_token_ids.end(), token_id) != _eos_token_ids.end();
 }
 
 std::vector<size_t> QwenToken::encode(

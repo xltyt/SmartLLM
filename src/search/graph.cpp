@@ -1,5 +1,5 @@
 #include "graph.h"
-#include "model/qwen3/qwen3.h"
+#include "model/model.h"
 
 #if USE_NPU
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
@@ -13,15 +13,18 @@ bool DecodeGraph::supported() {
 #endif
 }
 
-DecodeGraph::DecodeGraph(Qwen3ForCausalLM& model, int64_t context_len, int64_t batch_size, Output output) :
+DecodeGraph::DecodeGraph(LanguageModel& model, int64_t context_len, int64_t vocab_size,
+                         int64_t batch_size, Output output) :
   _model(model),
-  _device(model.model->embed_tokens->weight.device()),
+  _device(model.device()),
   _context_len(context_len),
+  _vocab_size(vocab_size),
   _batch_size(batch_size),
   _output_mode(output) {
 
   TORCH_CHECK(supported(), "Decode graph requires an NPU build");
   TORCH_CHECK(_device.is_privateuseone(), "Decode graph requires an NPU model");
+  TORCH_CHECK(vocab_size > 0, "Decode graph requires a positive vocabulary size");
   // KVCache validates batch and capacity during the warmup before capture.
   TORCH_CHECK(context_len > 0 && batch_size > 0,
               "Decode graph requires a positive batch size and fixed context length");
@@ -138,7 +141,7 @@ torch::Tensor DecodeGraph::forward(
   for (int64_t b = 0; b < _batch_size; ++b) {
     TORCH_CHECK(positions[b] >= 0 && positions[b] < _context_len,
                 "Decode position exceeds graph context");
-    TORCH_CHECK(token_ids[b] >= 0 && token_ids[b] < _model.model->embed_tokens->weight.size(0),
+    TORCH_CHECK(token_ids[b] >= 0 && token_ids[b] < _vocab_size,
                 "Decode token is outside the vocabulary");
   }
 #if USE_NPU

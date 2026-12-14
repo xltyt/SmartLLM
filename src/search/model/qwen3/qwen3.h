@@ -14,6 +14,7 @@
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 #include "layers/layer_norm.h"
 #include "kv_cache.h"
+#include "model/model.h"
 #include "utils/model_utils.h"
 
 // Ref:
@@ -236,7 +237,7 @@ public:
   std::shared_ptr<Qwen3RotaryEmbedding> rotary_emb{nullptr};
 };
 
-class Qwen3ForCausalLM : public torch::nn::Module {
+class Qwen3ForCausalLM : public LanguageModel {
 public:
   Qwen3ForCausalLM(
     int vocab_size,
@@ -252,28 +253,31 @@ public:
     c10::intrusive_ptr<c10d::Backend> mlp_tp = nullptr,
     c10::intrusive_ptr<c10d::Backend> attention_tp = nullptr
     );
-  virtual ~Qwen3ForCausalLM();
+  ~Qwen3ForCausalLM() override;
+
+  torch::Device device() const override;
+  void tie_weights() override;
 
 public:
   // MLP-only weight filter; Attention TP uses Qwen3Attention::weight_filter.
   static WeightFilter weight_filter(int tp_rank, int tp_size);
-  void prepare_fused_weights();
+  void prepare_fused_weights() override;
   // Return logits using device-position KV writes and a fixed-length masked view.
   torch::Tensor forward_static_decode(
     const torch::Tensor& input_ids,
-    const DecodeContext& context);
+    const DecodeContext& context) override;
   torch::Tensor forward(
     const std::vector<int64_t>& input_ids,
     int logits_to_keep = 1,
     int start_pos = 0
-    );
+    ) override;
   // Batch rows may have different lengths; padding outputs must be ignored.
   // Positive logits_to_keep selects each row's last valid tokens, right-padded
   // to min(logits_to_keep, longest row). Nonpositive values return all positions.
   torch::Tensor forward(
     const std::vector<std::vector<int64_t>>& input_ids,
     int logits_to_keep = 1,
-    int start_pos = 0);
+    int start_pos = 0) override;
   torch::Tensor forward(std::initializer_list<int64_t> input_ids,
                         int logits_to_keep = 1, int start_pos = 0) {
     return forward(std::vector<int64_t>(input_ids), logits_to_keep, start_pos);

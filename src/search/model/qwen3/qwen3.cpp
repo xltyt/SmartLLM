@@ -1025,6 +1025,14 @@ Qwen3ForCausalLM::Qwen3ForCausalLM(
 Qwen3ForCausalLM::~Qwen3ForCausalLM() {
 }
   
+torch::Device Qwen3ForCausalLM::device() const {
+  return model->embed_tokens->weight.device();
+}
+
+void Qwen3ForCausalLM::tie_weights() {
+  lm_head->weight.copy_(model->embed_tokens->weight);
+}
+
 WeightFilter Qwen3ForCausalLM::weight_filter(int tp_rank, int tp_size) {
   TORCH_CHECK(tp_size > 0 && tp_rank >= 0 && tp_rank < tp_size, "Invalid Qwen3 TP rank/size");
   if (tp_size == 1) {

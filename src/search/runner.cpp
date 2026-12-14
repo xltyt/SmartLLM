@@ -98,28 +98,8 @@ void Runner::initialize(
   _batch_size = 1;
   _kv_cache->set_batch_size(_batch_size);
   auto options = torch::TensorOptions().dtype(dtype).device(device);
-  _model = std::make_unique<Qwen3ForCausalLM>(
-    config["vocab_size"],
-    config["hidden_size"],
-    config["num_hidden_layers"],
-    config["num_attention_heads"],
-    config["num_key_value_heads"],
-    config["head_dim"],
-    config["intermediate_size"],
-    config["rms_norm_eps"],
-    _kv_cache.get(),
-    options,
-    tp,
-    tp
-    );
   WeightFilter weight_filter;
-  if (tp_size > 1) {
-    auto attention_filter = Qwen3Attention::weight_filter(tp->getRank(), tp_size);
-    auto mlp_filter = Qwen3ForCausalLM::weight_filter(tp->getRank(), tp_size);
-    weight_filter = [attention_filter, mlp_filter](const std::string& name, torch::Tensor& weight) {
-      return attention_filter(name, weight) && mlp_filter(name, weight);
-    };
-  }
+  _model = create_model(config, _kv_cache.get(), options, tp, weight_filter);
   const WeightTarget target{*_model, weight_filter};
   if (load_weights) {
     load_weights(target);
@@ -130,7 +110,7 @@ void Runner::initialize(
   {
     torch::NoGradGuard no_grad;
     if (config["tie_word_embeddings"]) {
-      _model->lm_head->weight.copy_(_model->model->embed_tokens->weight);
+      _model->tie_weights();
     }
     for (auto& param : _model->parameters()) {
       if (!param.is_contiguous()) {
@@ -151,6 +131,7 @@ void Runner::initialize(
       _decode_graphs[batch_size - 1] = std::make_unique<DecodeGraph>(
         *_model,
         _max_seq_len,
+        _vocab_size,
         batch_size,
         !_return_token_ids ? DecodeGraph::Output::Logits : (_return_output ? DecodeGraph::Output::TokenIds : DecodeGraph::Output::Discard)
         );
@@ -373,7 +354,7 @@ torch::Tensor Runner::decode(int64_t token_id, int64_t position) {
     return _decode_graphs[0]->forward(token_id, position);
   }
 #if USE_GPU
-  return select_output(_model->forward({token_id}, 1, position));
+  return select_output(_model->forward(std::vector<int64_t>{token_id}, 1, position));
 #else
   _decode_token.fill_(token_id);
   _decode_position.fill_(position);

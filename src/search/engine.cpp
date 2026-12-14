@@ -236,9 +236,7 @@ static std::vector<int64_t> prepare_prompt(
   if (request.prompt.empty()) {
     throw std::invalid_argument("prompt must not be empty");
   }
-  // Qwen3 single-turn chat template, enable_thinking=false.
-  const std::string prompt = "<|im_start|>user\n" + request.prompt +
-    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  const std::string prompt = tokenizer.format_prompt(request.prompt);
   auto ids = tokenizer.encode(prompt);
   if (ids.empty() ||
       ids.size() > static_cast<size_t>(capacity) ||
@@ -528,7 +526,7 @@ void Engine::generate(
     bool finished = false;
     std::exception_ptr error;
     try {
-      if (!job->request.ignore_eos && (token == 151643 || token == 151645)) {
+      if (!job->request.ignore_eos && tokenizer.is_eos(token)) {
         job->result.finish_reason = "stop";
         finished = true;
       }

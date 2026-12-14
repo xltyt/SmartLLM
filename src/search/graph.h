@@ -12,7 +12,7 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #endif
 
-class Qwen3ForCausalLM;
+class LanguageModel;
 
 // One fixed batch size and context length, serialized calls. Prefill remains eager.
 // Prepare weights/RoPE before first forward. Model/cache must outlive this object;
@@ -27,8 +27,9 @@ public:
   };
   static bool supported();
   DecodeGraph(
-    Qwen3ForCausalLM& model,
+    LanguageModel& model,
     int64_t context_len,
+    int64_t vocab_size,
     int64_t batch_size = 1,
     Output output = Output::Logits
     );
@@ -45,9 +46,10 @@ public:
   int64_t replay_count() const;
 
 private:
-  Qwen3ForCausalLM& _model;
+  LanguageModel& _model;
   torch::Device _device;
   int64_t _context_len;
+  int64_t _vocab_size;
   int64_t _batch_size;
   Output _output_mode;
   torch::Tensor select_output(torch::Tensor logits) const;

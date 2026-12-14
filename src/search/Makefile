@@ -153,6 +153,7 @@ SOURCES += \
   layers/layer_norm.o \
   layers/rotary_embedding.o \
   layers/sampler.o \
+  model/model.o \
   model/qwen3/qwen3.o \
   graph.o \
   runner.o \
@@ -248,6 +249,7 @@ $(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) : \
 
 $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME) : \
 	$(OBJS_DIR)/test_runner.o \
+	$(OBJS_DIR)/model/model.o \
 	$(OBJS_DIR)/model/qwen3/qwen3.o \
 	$(OBJS_DIR)/graph.o \
 	$(OBJS_DIR)/runner.o \
@@ -291,6 +293,10 @@ $(TEST_DIR)/test_token : \
 # Shared cache and model declarations are used across directory boundaries.
 $(OBJS_DIR)/kv_cache.o $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_kv_cache.o $(OBJS_DIR)/test_graph.o: kv_cache.h
 $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o: model/qwen3/qwen3.h
+
+# Model interface and generic decode context cross component boundaries.
+$(OBJS_DIR)/model/model.o $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/kv_cache.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o $(OBJS_DIR)/test_kv_cache.o: model/model.h
+$(OBJS_DIR)/model/model.o: model/qwen3/qwen3.h
 
 # Rebuild graph users when its class layout changes.
 $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o: graph.h

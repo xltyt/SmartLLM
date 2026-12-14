@@ -10,13 +10,7 @@
 
 #define C10_USE_GLOG
 #include <torch/torch.h>
-
-// Host metadata is fixed during capture; position values stay on the device.
-struct DecodeContext {
-  // One device position per batch row, or one shared position for all rows.
-  torch::Tensor positions;
-  int64_t context_len;
-};
+#include "model/model.h"
 
 class KVCache {
 public:

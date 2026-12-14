@@ -16,6 +16,8 @@ public:
   virtual ~QwenToken();
 
 public:
+  std::string format_prompt(const std::string& prompt) const;
+  bool is_eos(int64_t token_id) const;
   std::vector<size_t> encode(
     const std::string& text
     );
@@ -25,6 +27,9 @@ public:
 
 protected:
   TikTokenEncoding *_encoding = NULL;
+
+private:
+  std::vector<int64_t> _eos_token_ids{151643, 151645};
 };
 
 #endif
