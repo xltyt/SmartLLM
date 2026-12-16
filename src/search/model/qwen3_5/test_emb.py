@@ -6,6 +6,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 import os
 
 name = os.path.join(os.path.dirname(__file__), "../../../../../models", os.environ["MODEL_NAME"])
+print(name)
 tok = AutoTokenizer.from_pretrained(name)
 
 if os.getenv("FULL", "1") == "1":

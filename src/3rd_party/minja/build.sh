@@ -26,7 +26,11 @@ export PKG_CONFIG_PATH=$DST/lib/pkgconfig:$PKG_CONFIG_PATH
 
 cp -r $CUR_DIR/pkg/ minja
 cd minja
-sed -i '1316,1316s/};/}/' include/minja/minja.hpp
+if [ "$(uname -s)" = "Darwin" ]; then
+  perl -pi -e 's/};/}/ if $. == 1316' include/minja/minja.hpp
+else
+  sed -i '1316,1316s/};/}/' include/minja/minja.hpp
+fi
 mkdir build
 cd build
 if [ "$PLATFORM" = "arm" ]; then

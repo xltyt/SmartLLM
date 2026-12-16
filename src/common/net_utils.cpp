@@ -6,7 +6,10 @@
 \****************************************************/
  
 #include "net_utils.h"
+#ifdef __linux__
 #include <malloc.h>
+#include <netpacket/packet.h>
+#endif
 #include <string.h>
 #include <curl/curl.h>
 #include <curl/easy.h>
@@ -19,7 +22,6 @@
 #include <arpa/inet.h>
 #include <netinet/if_ether.h>
 #include <net/if_arp.h>
-#include <netpacket/packet.h>
 #include <net/if.h>
 #include <net/ethernet.h>
 #include <arpa/inet.h>

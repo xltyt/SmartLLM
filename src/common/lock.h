@@ -271,6 +271,7 @@ namespace common {
     Mutex lock;
   };
 
+#ifdef __linux__
   class Spin {
   public:
     Spin() {
@@ -290,6 +291,7 @@ namespace common {
     pthread_spinlock_t spin_;
     DISALLOW_COPY_AND_ASSIGN(Spin);
   };
+#endif
 }
 
 #endif

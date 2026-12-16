@@ -1,5 +1,6 @@
 #include "qwen3_5.h"
 #include "qwen3_5_utils.h"
+#include <cmath>
 
 Qwen35RMSNorm::Qwen35RMSNorm(int hidden_size, float eps, torch::TensorOptions tensor_options) :
   _eps(eps) {
@@ -24,6 +25,13 @@ torch::Tensor Qwen35RMSNormGated::forward(const torch::Tensor& x, const torch::T
   return (scaled * torch::silu(gate.to(torch::kFloat32))).to(x.scalar_type());
 }
 
+static torch::nn::Linear make_linear(int in, int out, const torch::TensorOptions& tensor_options) {
+  auto linear = torch::nn::Linear(torch::nn::LinearOptions(1, 1).bias(false));
+  linear->options = torch::nn::LinearOptions(in, out).bias(false);
+  linear->weight.set_data(torch::empty({out, in}, tensor_options));
+  return linear;
+}
+
 Qwen35GatedDeltaNet::Qwen35GatedDeltaNet(
   int hidden_size,
   int num_k_heads,
@@ -42,16 +50,10 @@ Qwen35GatedDeltaNet::Qwen35GatedDeltaNet(
   TORCH_CHECK(num_k_heads > 0 && num_v_heads % num_k_heads == 0, "GDN value heads must be divisible by key heads");
   _num_key_value_groups = num_v_heads / num_k_heads;
   const int conv_dim = 2 * _key_dim + _value_dim;
-  auto make_linear = [&](int in, int out) {
-    auto linear = torch::nn::Linear(torch::nn::LinearOptions(1, 1).bias(false));
-    linear->options = torch::nn::LinearOptions(in, out).bias(false);
-    linear->weight.set_data(torch::empty({out, in}, tensor_options));
-    return linear;
-  };
-  in_proj_qkv = register_module("in_proj_qkv", make_linear(hidden_size, conv_dim));
-  in_proj_z = register_module("in_proj_z", make_linear(hidden_size, _value_dim));
-  in_proj_b = register_module("in_proj_b", make_linear(hidden_size, num_v_heads));
-  in_proj_a = register_module("in_proj_a", make_linear(hidden_size, num_v_heads));
+  in_proj_qkv = register_module("in_proj_qkv", make_linear(hidden_size, conv_dim, tensor_options));
+  in_proj_z = register_module("in_proj_z", make_linear(hidden_size, _value_dim, tensor_options));
+  in_proj_b = register_module("in_proj_b", make_linear(hidden_size, num_v_heads, tensor_options));
+  in_proj_a = register_module("in_proj_a", make_linear(hidden_size, num_v_heads, tensor_options));
   conv1d = register_module("conv1d", torch::nn::Conv1d(
     torch::nn::Conv1dOptions(conv_dim, conv_dim, conv_kernel_size)
       .groups(conv_dim)
@@ -61,7 +63,7 @@ Qwen35GatedDeltaNet::Qwen35GatedDeltaNet(
   dt_bias = register_parameter("dt_bias", torch::ones({num_v_heads}, tensor_options));
   A_log = register_parameter("A_log", torch::empty({num_v_heads}, tensor_options));
   norm = register_module("norm", std::make_shared<Qwen35RMSNormGated>(head_v_dim, rms_norm_eps, tensor_options));
-  out_proj = register_module("out_proj", make_linear(_value_dim, hidden_size));
+  out_proj = register_module("out_proj", make_linear(_value_dim, hidden_size, tensor_options));
 }
 
 torch::Tensor Qwen35GatedDeltaNet::forward(const torch::Tensor& hidden_states) {
@@ -96,6 +98,105 @@ torch::Tensor Qwen35GatedDeltaNet::forward(const torch::Tensor& hidden_states) {
     );
   output = norm->forward(output.reshape({-1, _head_v_dim}), z);
   return out_proj->forward(output.reshape({batch_size, seq_len, _value_dim}));
+}
+
+Qwen35Attention::Qwen35Attention(
+  int hidden_size,
+  int num_heads,
+  int num_kv_heads,
+  int head_dim,
+  float rms_norm_eps,
+  torch::TensorOptions tensor_options
+  ) : _head_dim(head_dim) {
+  TORCH_CHECK(num_kv_heads > 0 && num_heads % num_kv_heads == 0, "Invalid GQA head counts");
+  _num_key_value_groups = num_heads / num_kv_heads;
+  q_proj = register_module("q_proj", make_linear(hidden_size, num_heads * head_dim * 2, tensor_options));
+  k_proj = register_module("k_proj", make_linear(hidden_size, num_kv_heads * head_dim, tensor_options));
+  v_proj = register_module("v_proj", make_linear(hidden_size, num_kv_heads * head_dim, tensor_options));
+  o_proj = register_module("o_proj", make_linear(num_heads * head_dim, hidden_size, tensor_options));
+  q_norm = register_module("q_norm", std::make_shared<Qwen35RMSNorm>(head_dim, rms_norm_eps, tensor_options));
+  k_norm = register_module("k_norm", std::make_shared<Qwen35RMSNorm>(head_dim, rms_norm_eps, tensor_options));
+}
+
+// 沿最后一维平分旋转部分，将 [x1, x2] 变换为 [-x2, x1]。
+static torch::Tensor rotate_half(const torch::Tensor& x) {
+  auto halves = x.chunk(2, -1);
+  return torch::cat({-halves[1], halves[0]}, -1);
+}
+
+static std::pair<torch::Tensor, torch::Tensor> apply_rotary_pos_emb(
+  const torch::Tensor& query,
+  const torch::Tensor& key,
+  const torch::Tensor& cos,
+  const torch::Tensor& sin
+  ) {
+  // 1. 将 cos、sin 从 [B, S, rotary_dim] 扩展到 [B, 1, S, rotary_dim]，沿注意力头广播。
+  auto cos_view = cos.unsqueeze(1);
+  auto sin_view = sin.unsqueeze(1);
+
+  // 2. Partial RoPE 只旋转 Q、K 每个头的前 rotary_dim 维。
+  const auto rotary_dim = cos.size(-1);
+  auto q_rot = query.slice(-1, 0, rotary_dim);
+  auto k_rot = key.slice(-1, 0, rotary_dim);
+  auto q_embed = q_rot * cos_view + rotate_half(q_rot) * sin_view;
+  auto k_embed = k_rot * cos_view + rotate_half(k_rot) * sin_view;
+
+  // 3. 拼回未旋转的部分，保持 Q、K 的原始形状。
+  return {torch::cat({q_embed, query.slice(-1, rotary_dim)}, -1),
+          torch::cat({k_embed, key.slice(-1, rotary_dim)}, -1)};
+}
+
+static std::pair<torch::Tensor, torch::Tensor> eager_attention_forward(
+  const torch::Tensor& query,
+  const torch::Tensor& key,
+  const torch::Tensor& value,
+  int64_t num_key_value_groups,
+  const std::optional<torch::Tensor>& attention_mask,
+  double scaling
+  ) {
+  // 1. 按 GQA 分组扩展 K、V，使其头数与 Q 一致
+  auto key_states = key.repeat_interleave(num_key_value_groups, 1);
+  auto value_states = value.repeat_interleave(num_key_value_groups, 1);
+
+  // 2. 计算缩放后的注意力分数 Q · K^T * scaling，形状为 [B, N, Q_len, KV_len]
+  auto attn_weights = torch::matmul(query, key_states.transpose(2, 3)) * scaling;
+
+  // 3. 叠加 Attention Mask，屏蔽不可见的位置
+  if (attention_mask.has_value()) {
+    attn_weights = attn_weights + attention_mask.value();
+  }
+
+  // 4. 沿 KV 维度用 FP32 计算 Softmax，再转回 Q 的数据类型
+  attn_weights = torch::softmax(attn_weights, -1, torch::kFloat32).to(query.scalar_type());
+
+  // 5. 对 V 加权求和，转置为 [B, Q_len, N, D] 并保证内存连续
+  auto attn_output = torch::matmul(attn_weights, value_states).transpose(1, 2).contiguous();
+  return {attn_output, attn_weights};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
+  const torch::Tensor& hidden_states,
+  const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
+  const std::optional<torch::Tensor>& attention_mask
+  ) {
+  const auto batch_size = hidden_states.size(0);
+  const auto seq_len = hidden_states.size(1);
+  // Each head contains its own query and gate.
+  auto q_gate = q_proj->forward(hidden_states).view({batch_size, seq_len, -1, 2 * _head_dim}).chunk(2, -1);
+  auto query = q_norm->forward(q_gate[0]).transpose(1, 2);
+  auto gate = q_gate[1].reshape({batch_size, seq_len, -1});
+  auto key = k_norm->forward(k_proj->forward(hidden_states).view({batch_size, seq_len, -1, _head_dim})).transpose(1, 2);
+  auto value = v_proj->forward(hidden_states).view({batch_size, seq_len, -1, _head_dim}).transpose(1, 2);
+
+  std::tie(query, key) = apply_rotary_pos_emb(
+    query, key, std::get<0>(position_embeddings), std::get<1>(position_embeddings)
+    );
+
+  auto [attn_output, attn_weights] = eager_attention_forward(
+    query, key, value, _num_key_value_groups, attention_mask, std::pow(_head_dim, -0.5)
+    );
+  attn_output = attn_output.reshape({batch_size, seq_len, -1});
+  return {o_proj->forward(attn_output * gate.sigmoid()), attn_weights};
 }
 
 Qwen35DecoderLayer::Qwen35DecoderLayer(

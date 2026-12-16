@@ -1,7 +1,8 @@
 CURRENT_PATH := $(abspath $(lastword $(MAKEFILE_LIST)))
 CURRENT_DIR := $(shell dirname $(CURRENT_PATH))
 
-PLATFORM ?= amd64
+OS := $(shell uname -s)
+PLATFORM ?= $(if $(filter arm64,$(shell uname -m)),arm,amd64)
 
 BUILD_MODULE_NAME=mycommon
 APP_DIR := $(CURRENT_DIR)/../../$(PLATFORM)/lib
@@ -9,7 +10,12 @@ OBJS_DIR := $(CURRENT_DIR)/../../$(PLATFORM)/build/$(BUILD_MODULE_NAME)
 THIRD_DIR := $(CURRENT_DIR)/../../$(PLATFORM)/local
 TEST_DIR := $(CURRENT_DIR)/../../$(PLATFORM)/test
 
-ifeq ($(PLATFORM),arm)
+ifeq ($(OS),Darwin)
+  CC=clang
+  CXX=clang++
+  AR=ar
+  STRIP=strip -x
+else ifeq ($(PLATFORM),arm)
   CC=aarch64-linux-gnu-gcc
   CXX=aarch64-linux-gnu-g++
   AR=aarch64-linux-gnu-ar
@@ -45,6 +51,10 @@ LIBS += \
 #CFLAGS    += -O2 -g -std=c++11 -fstack-protector --param=ssp-buffer-size=4 -Wformat -Wformat-security -Wl,-z,relro,-z,now -Wl,--as-needed -Wl,--no-copy-dt-needed-entries -Wl,-z,noexecstatck -Wl,-z,noexecheap -static-libstdc++ -static-libgcc -w
 CFLAGS    += -O2 -g -std=c++17 -static-libstdc++ -static-libgcc -Wno-narrowing
 CFLAGS    += -DNDEBUG -DFORTIFY_SOURCE=2 -fPIC
+ifeq ($(OS),Darwin)
+  CFLAGS := $(filter-out -static-libstdc++ -static-libgcc,$(CFLAGS)) -Wno-register -D_LIBCPP_ENABLE_CXX17_REMOVED_UNARY_BINARY_FUNCTION
+  LIBS := $(filter-out -lrt,$(LIBS))
+endif
 LIBPATHS  +=
 CPPFLAGS  = $(CFLAGS) -std=c++17
 CXXFLAGS  = $(CFLAGS) -std=c++17

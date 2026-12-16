@@ -7,6 +7,7 @@ MODE ?= cpu
 CUDA_VERSION ?= 12.2
 CANN_VERSION ?= 9.0.0
 CANN_HOME ?= $(if $(ASCEND_HOME_PATH),$(ASCEND_HOME_PATH),/usr/local/Ascend/ascend-toolkit/latest)
+OS := $(shell uname -s)
 PLATFORM ?= amd64
 
 VERSION=$(shell awk -F'|' '{print $$2}' ../../README.md | sed '/^ *$$/d' | awk -F'`' '{print $$2}' | tail -1)
@@ -26,7 +27,12 @@ else
   endif
 endif
 
-ifeq ($(PLATFORM),arm)
+ifeq ($(OS),Darwin)
+  CC=clang
+  CXX=clang++
+  AR=ar
+  STRIP=strip -x
+else ifeq ($(PLATFORM),arm)
 	CC=aarch64-linux-gnu-gcc
 	CXX=aarch64-linux-gnu-g++
 	STRIP=aarch64-linux-gnu-strip
@@ -74,7 +80,7 @@ else
     TORCH_INCLUDE += -I$(CANN_HOME)/include
   else
     TORCH_ROOT = $(THIRD_DIR)/torch/cpu
-    TORCH_LIB = -ltorch_cpu -ltorch -lc10 -Wl,-rpath,'$$ORIGIN/../local/torch/cpu/lib'
+    TORCH_LIB = -ltorch_cpu -ltorch -lc10 -Wl,-rpath,'$(if $(filter Darwin,$(OS)),@loader_path,$$ORIGIN)/../local/torch/cpu/lib'
   endif
 endif
 
@@ -92,7 +98,7 @@ ifeq ($(MODE),gpu)
   else ifeq ($(CUDA_VERSION),12.4)
     CUDA_LIB += -lculibos
   endif
-  CUDA_LIB += -Wl,-rpath=/usr/local/cuda-$(CUDA_VERSION)/lib64/ 
+  CUDA_LIB += -Wl,-rpath,/usr/local/cuda-$(CUDA_VERSION)/lib64/ 
   #CUDA_LIB += /usr/local/cuda-$(CUDA_VERSION)/lib64/stubs/libnvidia-ml.so
 endif
 INCLUDES += \
@@ -131,6 +137,10 @@ BASE_LIBS += \
   -ldl \
   -lpthread
 
+ifeq ($(OS),Darwin)
+  BASE_LIBS := $(filter-out -lrt,$(BASE_LIBS))
+endif
+
 LIBS += \
   -L. \
   $(BASE_LIBS)
@@ -145,10 +155,19 @@ ifeq ($(MODE),npu)
   CFLAGS += -DUSE_NPU=1 -DMY_CANN_VERSION=\"$(CANN_VERSION)\" -DGLIBCXX_USE_CXX11_ABI=1
 endif
 CXX_STANDARD ?= $(if $(filter hip,$(MODE)),c++20,c++17)
-CFLAGS    += -O2 -g -std=$(CXX_STANDARD) -fopenmp
+CFLAGS    += -O2 -g -std=$(CXX_STANDARD)
+ifeq ($(OS),Darwin)
+  OMP_ROOT := $(shell brew --prefix libomp)
+  CFLAGS += -Xclang -fopenmp
+  CFLAGS += -D_LIBCPP_ENABLE_CXX17_REMOVED_UNARY_BINARY_FUNCTION
+  INCLUDES += -I$(OMP_ROOT)/include
+  LIBS += -L$(OMP_ROOT)/lib -lomp
+else
+  CFLAGS += -fopenmp
+endif
 ifeq ($(MODE),hip)
   CFLAGS += -DUSE_HIP=1 -DUSE_ROCM=1 -D__HIP_PLATFORM_AMD__=1 -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_CXX11_ABI)
-else
+else ifneq ($(OS),Darwin)
   CFLAGS += -static-libstdc++ -static-libgcc
 endif
 ifeq ($(PLATFORM),amd64)
@@ -195,11 +214,18 @@ all : prep $(BINS) test
 prep:
 	@mkdir -p $(OBJS_DIR)
 
+ifeq ($(OS),Darwin)
+  $(BINS): LIBS += -Wl,-dead_strip \
+    -Wl,-U,_MallocExtension_ReleaseFreeMemory \
+    -Wl,-U,_ProfilerStart \
+    -Wl,-U,_ProfilerStop
+endif
+
 $(APP_DIR)/$(BUILD_MODULE_NAME) : $(OBJS_PB) $(OBJS) $(OBJS_DIR)/main.o
 ifeq ($(MODE),gpu)
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(THIRD_DIR)/lib/libbrpc.a $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -Wl,-rpath=/usr/local/cuda-$(CUDA_VERSION)/lib64/
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(THIRD_DIR)/lib/libbrpc.a $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -Wl,-rpath,/usr/local/cuda-$(CUDA_VERSION)/lib64/
 else
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(THIRD_DIR)/lib/libbrpc.a $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(THIRD_DIR)/lib/libbrpc.a $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib
 endif
 	$(STRIP) $@
   
@@ -258,13 +284,13 @@ $(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) : \
 	$(OBJS_DIR)/layers/layer_norm.o \
 	$(OBJS_DIR)/layers/rotary_embedding.o \
 	$(OBJS_DIR)/layers/sampler.o
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
 $(TEST_DIR)/$(TEST_MODEL_UTILS_MODULE_NAME) : \
 	$(OBJS_DIR)/utils/test_model_utils.o \
 	$(OBJS_DIR)/utils/model_utils.o
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
 $(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) : \
@@ -276,7 +302,7 @@ $(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) : \
 	$(OBJS_DIR)/token/core_bpe.o \
 	$(OBJS_DIR)/token/tiktoken.o \
 	$(OBJS_DIR)/token/qwen_token.o
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
 $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) : \
@@ -284,14 +310,14 @@ $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) : \
 	$(OBJS_DIR)/model/qwen3_5/qwen3_5.o \
 	$(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o \
 	$(OBJS_DIR)/utils/model_utils.o
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
 $(TEST_DIR)/$(TEST_GDN_MODULE_NAME) : \
 	$(OBJS_DIR)/model/qwen3_5/test_gdn.o \
 	$(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o \
 	$(OBJS_DIR)/utils/model_utils.o
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
 $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME) : \
@@ -306,13 +332,13 @@ $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME) : \
 	$(OBJS_DIR)/token/core_bpe.o \
 	$(OBJS_DIR)/token/tiktoken.o \
 	$(OBJS_DIR)/token/qwen_token.o
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
 $(TEST_DIR)/$(TEST_KV_CACHE_MODULE_NAME) : \
 	$(OBJS_DIR)/test_kv_cache.o \
 	$(OBJS_DIR)/kv_cache.o
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
 $(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) : \
@@ -322,7 +348,7 @@ $(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) : \
 	$(OBJS_DIR)/kv_cache.o \
 	$(OBJS_DIR)/layers/layer_norm.o \
 	$(OBJS_DIR)/utils/model_utils.o
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
 $(OBJS_DIR)/search.pb.o: proto/search.proto
@@ -334,7 +360,7 @@ $(TEST_DIR)/test_token : \
 	$(OBJS_DIR)/token/core_bpe.o \
 	$(OBJS_DIR)/token/tiktoken.o \
 	$(OBJS_DIR)/token/qwen_token.o
-	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) $(WEB_LIBPATHS) $(WEB_LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) $(WEB_LIBPATHS) $(WEB_LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
 # Shared cache and model declarations are used across directory boundaries.

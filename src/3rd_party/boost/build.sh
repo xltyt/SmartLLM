@@ -24,7 +24,9 @@ set +e
 cp -r $CUR_DIR/pkg/ boost_${BOOST_VERSION}
 cd boost_${BOOST_VERSION}
 ./bootstrap.sh --prefix=$DST --libdir=$DST/lib
-if [ "$PLATFORM" = "arm" ]; then
+if [ "$(uname -s)" = "Darwin" ]; then
+  ./bjam install toolset=clang --without-python link=static runtime-link=static threading=multi cxxflags="$PARAM" cflags="$PARAM" linkflags="$PARAM" release -d2 -j$CPU_COUNT --prefix=$DST --libdir=$DST/lib
+elif [ "$PLATFORM" = "arm" ]; then
   sed -i "s/using gcc/using gcc : aarch64 : ${CROSS_COMPILE}gcc/g" project-config.jam
   ./bjam install --without-python link=static runtime-link=static threading=multi cxxflags="$PARAM" cflags="$PARAM" linkflags="$PARAM" release -d2 -j$CPU_COUNT --prefix=$DST --libdir=$DST/lib
 else

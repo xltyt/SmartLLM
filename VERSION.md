@@ -60,3 +60,4 @@
 | 2026-12-16 | qwen3.8: emb, input_layernorm/gdn(layer0) |
 |            | 支持hip版torch |
 |            | 支持mac版torch(cpu) |
+| 2026-12-16 | qwen3.8: self attn(layer0) |
