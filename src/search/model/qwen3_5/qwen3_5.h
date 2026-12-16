@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <vector>
 
 class Qwen35RMSNorm : public torch::nn::Module {
 public:
@@ -128,6 +129,32 @@ public:
   std::shared_ptr<Qwen35Attention> self_attn{nullptr};
   std::shared_ptr<Qwen35RMSNorm> post_attention_layernorm{nullptr};
   std::shared_ptr<Qwen35MLP> mlp{nullptr};
+};
+
+class Qwen35RotaryEmbedding : public torch::nn::Module {
+public:
+  Qwen35RotaryEmbedding(
+    int64_t head_dim,
+    double rope_theta,
+    double partial_rotary_factor,
+    const std::vector<int64_t>& mrope_section,
+    torch::Device device = torch::kCPU
+    );
+  static std::tuple<torch::Tensor, double> compute_default_rope_parameters(
+    int64_t head_dim,
+    double rope_theta,
+    double partial_rotary_factor,
+    torch::Device device
+    );
+  std::pair<torch::Tensor, torch::Tensor> forward(
+    const torch::Tensor& x,
+    const torch::Tensor& position_ids
+    );
+
+private:
+  torch::Tensor _inv_freq;
+  double _attention_scaling;
+  std::vector<int64_t> _mrope_section;
 };
 
 class Qwen35Model : public torch::nn::Module {

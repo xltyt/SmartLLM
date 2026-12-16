@@ -288,6 +288,55 @@ torch::Tensor Qwen35DecoderLayer::forward(
   return residual + mlp->forward(post_attention_layernorm->forward(residual));
 }
 
+Qwen35RotaryEmbedding::Qwen35RotaryEmbedding(
+  int64_t head_dim,
+  double rope_theta,
+  double partial_rotary_factor,
+  const std::vector<int64_t>& mrope_section,
+  torch::Device device
+  ) : _mrope_section(mrope_section) {
+  TORCH_CHECK(_mrope_section.size() == 3, "MRoPE requires three sections");
+  auto [inv_freq, factor] = compute_default_rope_parameters(head_dim, rope_theta, partial_rotary_factor, device);
+  _inv_freq = register_buffer("inv_freq", inv_freq);
+  _attention_scaling = factor;
+}
+
+std::tuple<torch::Tensor, double> Qwen35RotaryEmbedding::compute_default_rope_parameters(
+  int64_t head_dim,
+  double rope_theta,
+  double partial_rotary_factor,
+  torch::Device device
+  ) {
+  // Partial RoPE 只为参与旋转的维度计算逆频率。
+  const auto dim = static_cast<int64_t>(head_dim * partial_rotary_factor);
+  TORCH_CHECK(dim > 0 && dim <= head_dim && dim % 2 == 0, "Invalid rotary dimension");
+  auto indices = torch::arange(0, dim, 2, torch::dtype(torch::kFloat32).device(device));
+  return {1.0 / torch::pow(rope_theta, indices / dim), 1.0};
+}
+
+std::pair<torch::Tensor, torch::Tensor> Qwen35RotaryEmbedding::forward(
+  const torch::Tensor& x,
+  const torch::Tensor& position_ids
+  ) {
+  torch::NoGradGuard no_grad;
+  // 纯文本 [B, S] 的三个位置轴相同，只需计算一次。
+  auto freqs = position_ids.unsqueeze(-1).to(torch::kFloat32) * _inv_freq.to(x.device(), torch::kFloat32);
+  if (position_ids.dim() == 3) {
+    // [3, B, S] 按 T、H、W 交错排列，保留 T 并替换 H、W 对应的频率。
+    TORCH_CHECK(position_ids.size(0) == 3, "Expected three MRoPE position axes");
+    auto thw = freqs[0];
+    for (int axis = 1; axis < 3; ++axis) {
+      const auto end = _mrope_section[axis] * 3;
+      thw.slice(-1, axis, end, 3).copy_(freqs[axis].slice(-1, axis, end, 3));
+    }
+    freqs = thw;
+  }
+  // [B, S, rotary_dim / 2] -> [B, S, rotary_dim]
+  auto emb = torch::cat({freqs, freqs}, -1);
+  return {(emb.cos() * _attention_scaling).to(x.scalar_type()),
+          (emb.sin() * _attention_scaling).to(x.scalar_type())};
+}
+
 Qwen35Model::Qwen35Model(
   int vocab_size,
   int hidden_size,

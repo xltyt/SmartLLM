@@ -162,6 +162,35 @@ TEST(Model, Qwen35ModelLayer3) {
   check_decoder_layer(3, "full_attention");
 }
 
+TEST(Model, Qwen35RotaryEmb) {
+  std::string content;
+  ASSERT_EQ(0, mycommon::file_read("./test_rotary_emb.pt", content));
+  auto ivalue = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end()));
+  ASSERT_TRUE(ivalue.isGenericDict());
+  auto data = ivalue.toGenericDict();
+  auto hidden_states = data.at("hidden_states").toTensor();
+  std::vector<int64_t> mrope_section;
+  for (const auto& section : data.at("mrope_section").toListRef()) {
+    mrope_section.push_back(section.toInt());
+  }
+  Qwen35RotaryEmbedding rotary_emb(
+    data.at("head_dim").toInt(),
+    data.at("rope_theta").toDouble(),
+    data.at("partial_rotary_factor").toDouble(),
+    mrope_section,
+    hidden_states.device()
+    );
+  for (const auto* name : {"text", "mrope"}) {
+    SCOPED_TRACE(name);
+    auto sample = data.at(name).toGenericDict();
+    auto [cos, sin] = rotary_emb.forward(hidden_states, sample.at("position_ids").toTensor());
+    ASSERT_EQ(cos.scalar_type(), hidden_states.scalar_type());
+    ASSERT_EQ(sin.scalar_type(), hidden_states.scalar_type());
+    ASSERT_TRUE(check_close("output_cos", cos, sample.at("output_cos").toTensor(), 1e-5, 1e-5));
+    ASSERT_TRUE(check_close("output_sin", sin, sample.at("output_sin").toTensor(), 1e-5, 1e-5));
+  }
+}
+
 int main(int argc, char *argv[]) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
