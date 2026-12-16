@@ -52,7 +52,7 @@ for MODEL_NAME in "${MODEL_NAMES[@]}"; do
     MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_rotary_emb.py
     MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35RotaryEmb "$@"
     #
-    #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH ../test_model_qwen3 --gtest_filter=Model.Qwen3AttentionMask "$@"
+    MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35AttentionMask "$@"
     #
     #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_model.py
     #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH ../test_model_qwen3 --gtest_filter=Model.Qwen3Model "$@"

@@ -13,8 +13,11 @@ with open(name + "/config.json") as f:
 
 rotary_emb = Qwen3_5TextRotaryEmbedding(config)
 rotary_emb.eval()
-hidden_states = torch.zeros(2, 8, config.hidden_size, dtype=torch.bfloat16)
-position_ids = torch.arange(16).view(2, 8)
+torch.manual_seed(42)
+weight = torch.randn(16, config.hidden_size, dtype=torch.bfloat16)
+ids = torch.randperm(16).unsqueeze(0)
+hidden_states = torch.nn.functional.embedding(ids, weight)
+position_ids = torch.arange(ids.size(1)).unsqueeze(0)
 mrope_ids = torch.stack([position_ids, position_ids + 128, position_ids + 4096])
 
 def reference(ids):
@@ -27,6 +30,9 @@ torch.save({
   "rope_theta": float(config.rope_parameters["rope_theta"]),
   "partial_rotary_factor": config.rope_parameters["partial_rotary_factor"],
   "mrope_section": config.rope_parameters["mrope_section"],
+  "ids": ids,
+  "weight": weight,
+  "position_ids": position_ids,
   "hidden_states": hidden_states,
   "text": reference(position_ids),
   "mrope": reference(mrope_ids),

@@ -165,6 +165,10 @@ public:
     torch::TensorOptions tensor_options = torch::TensorOptions(),
     float rms_norm_eps = 1e-6
     );
+  std::tuple<torch::Tensor, torch::Tensor> prepare(
+    const std::vector<int64_t>& input_ids,
+    int start_pos = 0
+    );
 
 private:
   torch::nn::Embedding embed_tokens{nullptr};

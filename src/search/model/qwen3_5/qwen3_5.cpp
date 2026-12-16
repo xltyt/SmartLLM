@@ -337,6 +337,26 @@ std::pair<torch::Tensor, torch::Tensor> Qwen35RotaryEmbedding::forward(
           (emb.sin() * _attention_scaling).to(x.scalar_type())};
 }
 
+// ============ Model ============
+
+inline torch::Tensor make_causal_mask(
+  int64_t seq_len,
+  torch::Dtype dtype = torch::kFloat32,
+  torch::Device device = torch::kCPU
+  ) {
+  // 1. 在 Softmax 中使用 -1e4f 或 -1e9f 足以让概率彻底归零，同时避免极端下溢
+  constexpr float MIN_VAL = -1e4f;
+
+  // 2. 创建 seq_len x seq_len 的常数矩阵
+  auto mask = torch::full({seq_len, seq_len}, MIN_VAL, torch::dtype(dtype).device(device));
+
+  // 3. triu(1) 仅保留对角线上方为 MIN_VAL，其余位置清零
+  mask = torch::triu(mask, /*diagonal=*/1);
+
+  // 4. unsqueeze 扩展至 [1, 1, seq_len, seq_len]
+  return mask.unsqueeze(0).unsqueeze(0);
+}
+
 Qwen35Model::Qwen35Model(
   int vocab_size,
   int hidden_size,
@@ -353,6 +373,28 @@ Qwen35Model::Qwen35Model(
     rms_norm_eps,
     tensor_options
     ));
+}
+
+std::tuple<torch::Tensor, torch::Tensor> Qwen35Model::prepare(
+  const std::vector<int64_t>& input_ids,
+  int start_pos /*= 0*/
+  ) {
+
+  auto device = this->embed_tokens->weight.device();
+  torch::Tensor tensor_input_ids = torch::from_blob(
+    (void *)input_ids.data(),
+    {1, static_cast<int64_t>(input_ids.size())},
+    torch::kInt64
+    ).to(device);
+  auto inputs_embeds = this->embed_tokens->forward(tensor_input_ids);
+
+  int64_t seq_len = inputs_embeds.size(1);
+
+  auto position_ids = torch::arange(seq_len, torch::device(inputs_embeds.device()).dtype(torch::kInt64)) + start_pos;
+
+  position_ids = position_ids.unsqueeze(0);
+
+  return std::make_tuple(inputs_embeds, position_ids);
 }
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

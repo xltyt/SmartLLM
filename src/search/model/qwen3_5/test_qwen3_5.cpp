@@ -191,6 +191,32 @@ TEST(Model, Qwen35RotaryEmb) {
   }
 }
 
+TEST(Model, Qwen35AttentionMask) {
+  std::string content;
+  mycommon::file_read("./test_rotary_emb.pt", content);
+  torch::IValue ivalue = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end()));
+  if (!ivalue.isGenericDict()) {
+    LOG(WARNING) << "Loaded data is not a dictionary!";
+    ASSERT_EQ(true, false);
+  }
+	auto data = ivalue.toGenericDict();
+	auto ids = data.at("ids").toTensor();
+	auto ref_hidden_states = data.at("hidden_states").toTensor();
+	auto ref_position_ids = data.at("position_ids").toTensor();
+
+  auto weight = data.at("weight").toTensor();
+  torch::NoGradGuard no_grad;
+  Qwen35Model model(weight.size(0), weight.size(1), weight.options());
+  model.named_parameters()["embed_tokens.weight"].copy_(weight);
+
+  std::vector<int64_t> input_ids(ids.data_ptr<int64_t>(), ids.data_ptr<int64_t>() + ids.numel());
+  auto [hidden_states, position_ids] = model.prepare(input_ids);
+  double rtol = 1e-5;
+	double atol = 1e-5;
+	ASSERT_EQ(true, check_close("hidden_states", hidden_states, ref_hidden_states, rtol, atol));
+	ASSERT_EQ(true, check_close("position_ids", position_ids, ref_position_ids, rtol, atol));
+}
+
 int main(int argc, char *argv[]) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
