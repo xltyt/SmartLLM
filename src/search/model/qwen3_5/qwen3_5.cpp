@@ -199,12 +199,93 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
   return {o_proj->forward(attn_output * gate.sigmoid()), attn_weights};
 }
 
+Qwen35MLP::Qwen35MLP(int hidden_size, int intermediate_size, torch::TensorOptions tensor_options) {
+  gate_proj = register_module("gate_proj", make_linear(hidden_size, intermediate_size, tensor_options));
+  up_proj = register_module("up_proj", make_linear(hidden_size, intermediate_size, tensor_options));
+  down_proj = register_module("down_proj", make_linear(intermediate_size, hidden_size, tensor_options));
+}
+
+torch::Tensor Qwen35MLP::forward(const torch::Tensor& x) {
+  return down_proj->forward(torch::silu(gate_proj->forward(x)) * up_proj->forward(x));
+}
+
 Qwen35DecoderLayer::Qwen35DecoderLayer(
   int hidden_size,
   float rms_norm_eps,
   torch::TensorOptions tensor_options
   ) {
   this->input_layernorm = register_module("input_layernorm", std::make_shared<Qwen35RMSNorm>(hidden_size, rms_norm_eps, tensor_options));
+}
+
+Qwen35DecoderLayer::Qwen35DecoderLayer(
+  const std::string& layer_type,
+  int hidden_size,
+  int intermediate_size,
+  float rms_norm_eps,
+  int num_attention_heads,
+  int num_key_value_heads,
+  int head_dim,
+  int linear_num_key_heads,
+  int linear_num_value_heads,
+  int linear_key_head_dim,
+  int linear_value_head_dim,
+  int linear_conv_kernel_dim,
+  torch::TensorOptions tensor_options
+  ) : Qwen35DecoderLayer(hidden_size, rms_norm_eps, tensor_options) {
+  if (layer_type == "linear_attention") {
+    linear_attn = register_module("linear_attn", std::make_shared<Qwen35GatedDeltaNet>(
+      hidden_size,
+      linear_num_key_heads,
+      linear_num_value_heads,
+      linear_key_head_dim,
+      linear_value_head_dim,
+      linear_conv_kernel_dim,
+      rms_norm_eps,
+      tensor_options
+      ));
+  }
+  else {
+    TORCH_CHECK(layer_type == "full_attention", "Unknown layer type: ", layer_type);
+    self_attn = register_module("self_attn", std::make_shared<Qwen35Attention>(
+      hidden_size,
+      num_attention_heads,
+      num_key_value_heads,
+      head_dim,
+      rms_norm_eps,
+      tensor_options
+      ));
+  }
+  post_attention_layernorm = register_module("post_attention_layernorm", std::make_shared<Qwen35RMSNorm>(
+    hidden_size,
+    rms_norm_eps,
+    tensor_options
+    ));
+  mlp = register_module("mlp", std::make_shared<Qwen35MLP>(
+    hidden_size,
+    intermediate_size,
+    tensor_options
+    ));
+}
+
+torch::Tensor Qwen35DecoderLayer::forward(
+  const torch::Tensor& hidden_states,
+  const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
+  const std::optional<torch::Tensor>& attention_mask
+  ) {
+  TORCH_CHECK(linear_attn || self_attn, "Decoder forward requires a complete layer configuration");
+  auto x = input_layernorm->forward(hidden_states);
+  if (linear_attn) {
+    // GDN 使用二维 padding mask，Self Attention 使用加法因果掩码。
+    if (attention_mask.has_value()) {
+      x = (x * attention_mask->unsqueeze(-1)).to(x.scalar_type());
+    }
+    x = linear_attn->forward(x);
+  }
+  else {
+    x = std::get<0>(self_attn->forward(x, position_embeddings, attention_mask));
+  }
+  auto residual = hidden_states + x;
+  return residual + mlp->forward(post_attention_layernorm->forward(residual));
 }
 
 Qwen35Model::Qwen35Model(

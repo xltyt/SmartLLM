@@ -42,12 +42,12 @@ for MODEL_NAME in "${MODEL_NAMES[@]}"; do
     
     MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_self_attn.py 3
     MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayerAttn3 "$@"
-    #
-    #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_layer.py 0
-    #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH ../test_model_qwen3 --gtest_filter=Model.Qwen3ModelLayer0 "$@"
-    #
-    #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_layer.py 1
-    #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH ../test_model_qwen3 --gtest_filter=Model.Qwen3ModelLayer1 "$@"
+
+    MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_layer.py 0
+    MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayer0 "$@"
+
+    MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_layer.py 3
+    MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayer3 "$@"
     #
     #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_rotary_emb.py
     #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH ../test_model_qwen3 --gtest_filter=Model.Qwen3RotaryEmb "$@"

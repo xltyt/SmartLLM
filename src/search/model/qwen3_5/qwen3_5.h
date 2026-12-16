@@ -3,6 +3,7 @@
 
 #include <torch/torch.h>
 #include <optional>
+#include <string>
 #include <tuple>
 
 class Qwen35RMSNorm : public torch::nn::Module {
@@ -83,10 +84,50 @@ private:
   std::shared_ptr<Qwen35RMSNorm> k_norm{nullptr};
 };
 
+class Qwen35MLP : public torch::nn::Module {
+public:
+  Qwen35MLP(int hidden_size, int intermediate_size, torch::TensorOptions tensor_options);
+  torch::Tensor forward(const torch::Tensor& x);
+
+private:
+  torch::nn::Linear gate_proj{nullptr};
+  torch::nn::Linear up_proj{nullptr};
+  torch::nn::Linear down_proj{nullptr};
+};
+
 class Qwen35DecoderLayer : public torch::nn::Module {
 public:
-  Qwen35DecoderLayer(int hidden_size, float rms_norm_eps, torch::TensorOptions tensor_options);
+  Qwen35DecoderLayer(
+    int hidden_size,
+    float rms_norm_eps,
+    torch::TensorOptions tensor_options
+    );
+  Qwen35DecoderLayer(
+    const std::string& layer_type,
+    int hidden_size,
+    int intermediate_size,
+    float rms_norm_eps,
+    int num_attention_heads,
+    int num_key_value_heads,
+    int head_dim,
+    int linear_num_key_heads,
+    int linear_num_value_heads,
+    int linear_key_head_dim,
+    int linear_value_head_dim,
+    int linear_conv_kernel_dim,
+    torch::TensorOptions tensor_options
+    );
+  torch::Tensor forward(
+    const torch::Tensor& hidden_states,
+    const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
+    const std::optional<torch::Tensor>& attention_mask
+    );
+
   std::shared_ptr<Qwen35RMSNorm> input_layernorm{nullptr};
+  std::shared_ptr<Qwen35GatedDeltaNet> linear_attn{nullptr};
+  std::shared_ptr<Qwen35Attention> self_attn{nullptr};
+  std::shared_ptr<Qwen35RMSNorm> post_attention_layernorm{nullptr};
+  std::shared_ptr<Qwen35MLP> mlp{nullptr};
 };
 
 class Qwen35Model : public torch::nn::Module {

@@ -108,6 +108,60 @@ TEST(Model, Qwen35ModelLayerAttn3) {
   ASSERT_TRUE(check_close("attn_weights", attn_weights, data.at("output_attn_weights").toTensor(), 1e-5, 1e-5));
 }
 
+static void check_decoder_layer(int layer_idx, const std::string& layer_type) {
+  std::string content;
+  ASSERT_EQ(0, mycommon::file_read("./test_layer_" + std::to_string(layer_idx) + ".pt", content));
+  auto ivalue = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end()));
+  ASSERT_TRUE(ivalue.isGenericDict());
+  auto data = ivalue.toGenericDict();
+  ASSERT_EQ(data.at("layer_type").toStringRef(), layer_type);
+  auto hidden_states = data.at("norm_input").toTensor();
+  auto position_embeddings = std::make_tuple(data.at("position_embeddings_cos").toTensor(),
+                                             data.at("position_embeddings_sin").toTensor());
+  auto attention_mask = data.at("attention_mask").toOptional<torch::Tensor>();
+  auto weights = data.at("weights").toGenericDict();
+
+  torch::NoGradGuard no_grad;
+  Qwen35DecoderLayer layer(
+    layer_type,
+    hidden_states.size(-1),
+    data.at("intermediate_size").toInt(),
+    data.at("eps").toDouble(),
+    data.at("num_heads").toInt(),
+    data.at("num_kv_heads").toInt(),
+    data.at("head_dim").toInt(),
+    data.at("num_k_heads").toInt(),
+    data.at("num_v_heads").toInt(),
+    data.at("head_k_dim").toInt(),
+    data.at("head_v_dim").toInt(),
+    data.at("conv_kernel_size").toInt(),
+    hidden_states.options()
+    );
+  auto params = layer.named_parameters();
+  ASSERT_EQ(params.size(), weights.size());
+  for (auto& param : params) {
+    param.value().copy_(weights.at(param.key()).toTensor());
+  }
+
+  auto mlp_output = layer.mlp->forward(data.at("mlp_input").toTensor());
+  ASSERT_TRUE(check_close("mlp_output", mlp_output, data.at("mlp_output").toTensor(), 1e-5, 1e-5));
+  auto layer_output = layer.forward(hidden_states, position_embeddings, attention_mask);
+  auto ref = data.at("layer_output").toTensor();
+  ASSERT_EQ(layer_output.scalar_type(), ref.scalar_type());
+  // BF16 rounding differences between chunked and recurrent GDN propagate through the MLP.
+  const bool bf16_gdn = layer.linear_attn && ref.scalar_type() == torch::kBFloat16;
+  ASSERT_TRUE(check_close("layer_output", layer_output, ref,
+                          bf16_gdn ? 1.0 / 128 : 1e-5, bf16_gdn ? 1.0 / 256 : 1e-5));
+}
+
+TEST(Model, Qwen35ModelLayer0) {
+  check_decoder_layer(0, "linear_attention");
+}
+
+TEST(Model, Qwen35ModelLayer3) {
+  check_decoder_layer(3, "full_attention");
+}
+
 int main(int argc, char *argv[]) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

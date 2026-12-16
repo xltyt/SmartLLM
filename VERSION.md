@@ -61,3 +61,4 @@
 |            | 支持hip版torch |
 |            | 支持mac版torch(cpu) |
 | 2026-12-16 | qwen3.8: self attn(layer0) |
+| 2026-12-16 | qwen3.8: mlp+layer(layer0/3) |
