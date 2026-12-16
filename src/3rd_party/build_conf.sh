@@ -3,8 +3,8 @@
 ARCH=$(uname -m)
 if [ "$PLATFORM" = "arm" ]; then
   PARAM="-fsigned-char -fPIC -Wno-error"
-  PARAM_LD="-fsigned-char -fPIC -Wno-error -Wl,-rpath=$DST/lib/"
-  PARAM_LD_C="-fsigned-char -fPIC -Wno-error -Wl,-rpath=$DST_C\\/lib\\/"
+  PARAM_LD="-fsigned-char -fPIC -Wno-error -Wl,-rpath,$DST/lib/"
+  PARAM_LD_C="-fsigned-char -fPIC -Wno-error -Wl,-rpath,$DST_C\\/lib\\/"
   if [ "$ARCH" = "x86_64" ]; then
     CROSS_PREFIX=aarch64-linux-gnu
     CROSS_COMPILE=${CROSS_PREFIX}-
@@ -18,8 +18,8 @@ if [ "$PLATFORM" = "arm" ]; then
   fi
 else
   PARAM="-fPIC -Wno-error"
-  PARAM_LD="-fPIC -Wno-error -Wl,-rpath=$DST/lib/"
-  PARAM_LD_C="-fPIC -Wno-error -Wl,-rpath=$DST_C\\/lib\\/"
+  PARAM_LD="-fPIC -Wno-error -Wl,-rpath,$DST/lib/"
+  PARAM_LD_C="-fPIC -Wno-error -Wl,-rpath,$DST_C\\/lib\\/"
   CROSS_PREFIX=
   CROSS_COMPILE=
   CROSS_HOST_PARAM=

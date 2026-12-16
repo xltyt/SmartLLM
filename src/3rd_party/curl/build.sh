@@ -6,7 +6,11 @@ set -x
 
 DST=$CUR_DIR/../../../${PLATFORM}/local
 DST_C=$(echo $DST | sed 's/\//\\\//g')
-CPU_COUNT=4
+if [ "$(uname -s)" = "Darwin" ]; then
+  CPU_COUNT=2
+else
+  CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
+fi
 
 mkdir -p ${CUR_DIR}/../../../build
 cd ${CUR_DIR}/../../../build
@@ -22,6 +26,9 @@ cd ${CUR_DIR}/../../../build
 
 cp -r $CUR_DIR/pkg/ curl-7.84.0
 cd curl-7.84.0
+if [ "$(uname -s)" = "Darwin" ]; then
+  perl -pi -e 's/\$TLSCHOICE, /\$TLSCHOICE[,] /g' configure.ac
+fi
 ./buildconf
 #./configure --prefix=$DST --enable-shared=no --enable-static=yes --with-pic --with-openssl --with-libssh2=$DST
 if [ "$PLATFORM" = "arm" ]; then

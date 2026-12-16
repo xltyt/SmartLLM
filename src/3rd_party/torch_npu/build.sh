@@ -32,7 +32,7 @@ export PKG_CONFIG_PATH=$DST/lib/pkgconfig:$PKG_CONFIG_PATH
 . $CUR_DIR/../build_conf.sh
 
 export TORCH_VERSION=2.10.0
-#cp -r $CUR_DIR/pkg/ pytorch_npu
+cp -r $CUR_DIR/pkg/ pytorch_npu
 cd pytorch_npu
    
 source /data/local/conda_env.sh

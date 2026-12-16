@@ -10,8 +10,12 @@ set -x
 
 DST=$CUR_DIR/../../../${PLATFORM}/local
 DST_C=$(echo $DST | sed 's/\//\\\//g')
-CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
-#CPU_COUNT=12
+if [ "$(uname -s)" = "Darwin" ]; then
+  CPU_COUNT=2
+else
+  CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
+  #CPU_COUNT=12
+fi
 ARCH=$(uname -m)
 
 mkdir -p ${CUR_DIR}/../../../build
@@ -22,9 +26,54 @@ export LD_LIBRARY_PATH=$DST/lib:$LD_LIBRARY_PATH
 export PKG_CONFIG_PATH=$DST/lib/pkgconfig:$PKG_CONFIG_PATH
 . $CUR_DIR/../build_conf.sh
 
+# Build ROCm separately from the existing CPU/CUDA installations. Run on the
+# target Linux host after initializing pkg and its recursive submodules.
+if [ "${MODE:-}" = "hip" ]; then
+  ROCM_HOME=${ROCM_HOME:-${ROCM_PATH:-/opt/rocm}}
+  HIP_PREFIX=${TORCH_HIP_PREFIX:-$DST/torch/hip}
+  HIP_SOURCE=${TORCH_HIP_SOURCE:-$CUR_DIR/../../../build/pytorch-hip}
+  HIP_BUILD=${TORCH_HIP_BUILD:-$CUR_DIR/../../../build/libtorch-hip}
+  PYTHON=${PYTHON:-python3}
+  export PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH:-gfx950}
+  export ROCM_PATH=$ROCM_HOME
+  export USE_ROCM=ON
+  export USE_CUDA=OFF
+  if [ ! -d "$ROCM_HOME/include" ] || [ ! -f "$CUR_DIR/pkg/CMakeLists.txt" ]; then
+    echo "HIP build requires ROCM_HOME and initialized PyTorch submodules" >&2
+    exit 1
+  fi
+  if [ ! -d "$HIP_SOURCE" ]; then
+    cp -a "$CUR_DIR/pkg" "$HIP_SOURCE"
+  fi
+  cd "$HIP_SOURCE"
+  "$PYTHON" tools/amd_build/build_amd.py
+  cmake -S "$HIP_SOURCE" -B "$HIP_BUILD" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$HIP_PREFIX" \
+    -DCMAKE_PREFIX_PATH="$ROCM_HOME;$DST" \
+    -DROCM_PATH="$ROCM_HOME" \
+    -DPYTORCH_ROCM_ARCH="$PYTORCH_ROCM_ARCH" \
+    -DUSE_ROCM=ON \
+    -DUSE_CUDA=OFF \
+    -DBUILD_PYTHON=OFF \
+    -DBUILD_TEST=OFF \
+    -DBUILD_SHARED_LIBS=ON \
+    -DUSE_GLOG=OFF \
+    -DUSE_DISTRIBUTED=ON \
+    -DUSE_NCCL=ON \
+    -DGLIBCXX_USE_CXX11_ABI="${TORCH_CXX11_ABI:-1}"
+  cmake --build "$HIP_BUILD" --parallel "${MAX_JOBS:-4}"
+  cmake --install "$HIP_BUILD"
+  exit 0
+fi
+
 export TORCH_VERSION=2.10.0
 #tar zxf $CUR_DIR/pkg/pytorch-${TORCH_VERSION}-git.tar.gz
-cp -r $CUR_DIR/pkg/ pytorch
+if [ "$(uname -s)" = "Darwin" ]; then
+  cp -RP "$CUR_DIR/pkg/." pytorch
+else
+  cp -r "$CUR_DIR/pkg/." pytorch
+fi
 cd pytorch
 #export TORCH_CXX_FLAGS="-D_GLIBCXX_USE_CXX11_ABI=0"
 #export GLIBCXX_USE_CXX11_ABI=0
@@ -56,9 +105,27 @@ if [ ! -d $DST/torch/cpu/lib ]; then
   #cp -f build/sleef/bin/* $DST/torch/cpu/bin/
   if [ "$PLATFORM" = "arm" ]; then
     #sed -i '545,546s/^/#/' ../CMakeLists.txt
-    if [ "$ARCH" = "aarch64" ]; then
+    
+    if [ "$(uname -s)" = "Darwin" ]; then
+      cmake --fresh \
+      -DUSE_CUDA=OFF \
+      -DUSE_ROCM=OFF \
+      -DUSE_MPS=OFF \
+      -DBUILD_TEST=OFF \
+      -DBUILD_PYTHON=OFF \
+      -DBUILD_ONNX_PYTHON=OFF \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBUILD_CUSTOM_PROTOBUF=OFF \
+      -DUSE_GLOG=OFF \
+      -DCMAKE_PREFIX_PATH="$DST" \
+      -DCMAKE_INSTALL_PREFIX="$DST/torch/cpu" \
+      -DPython_EXECUTABLE="$(which python3)" \
+      -DProtobuf_PROTOC_EXECUTABLE="$DST/bin/protoc" \
+        ..
+    elif [ "$ARCH" = "aarch64" ]; then
       cmake \
       -DUSE_CUDA=False \
+      -DUSE_ROCM=OFF \
       -DBUILD_TEST=False \
       -DBUILD_PYTHON=False \
       -DBUILD_ONNX_PYTHON=False \
@@ -75,6 +142,7 @@ if [ ! -d $DST/torch/cpu/lib ]; then
     else
       cmake \
       -DUSE_CUDA=False \
+      -DUSE_ROCM=OFF \
       -DBUILD_TEST=False \
       -DBUILD_PYTHON=False \
       -DBUILD_ONNX_PYTHON=False \
@@ -109,6 +177,7 @@ if [ ! -d $DST/torch/cpu/lib ]; then
     echo $MKLROOT 
     cmake \
     -DUSE_CUDA=False \
+    -DUSE_ROCM=OFF \
     -DBUILD_TEST=False \
     -DBUILD_PYTHON=False \
     -DBUILD_ONNX_PYTHON=False \
@@ -141,6 +210,9 @@ if [ ! -d $DST/torch/cpu/lib ]; then
 fi
 
 CUDA_VERSIONS=(12.2)
+if [ "${MODE:-}" = "cpu" ]; then
+  CUDA_VERSIONS=()
+fi
 for CUDA_VERSION in "${CUDA_VERSIONS[@]}"; do
   if [ ! -d $DST/torch/gpu/${CUDA_VERSION}/lib ]; then
     mkdir -p build_${CUDA_VERSION}

@@ -11,7 +11,11 @@ set -x
 
 DST=$CUR_DIR/../../../${PLATFORM}/local
 DST_C=$(echo $DST | sed 's/\//\\\//g')
-CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
+if [ "$(uname -s)" = "Darwin" ]; then
+  CPU_COUNT=2
+else
+  CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
+fi
 export PATH=$DST/bin:$PATH
 export PKG_CONFIG_PATH=$DST/lib/pkgconfig:$PKG_CONFIG_PATH
 export LD_LIBRARY_PATH=$DST/lib:$LD_LIBRARY_PATH
@@ -50,7 +54,7 @@ cp -r $CUR_DIR/pkg/ pcre2-${PCRE2_VERSION}
 cd pcre2-${PCRE2_VERSION}
 mkdir build
 cd build
-cmake $CMAKE_PARAM -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-fPIC -I$DST/include" -DCMAKE_CXX_FLAGS="-fPIC -I$DST/include" -DCMAKE_EXE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath=$DST/lib" -DCMAKE_MODULE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath=$DST/lib" -DCMAKE_SHARED_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath=$DST/lib" -DCMAKE_STATIC_LINKER_FLAGS="" -DCMAKE_INSTALL_LIBDIR=$DST/lib -DCMAKE_INSTALL_PREFIX=$DST -DCMAKE_PREFIX_PATH=$DST -DPCRE2_BUILD_TESTS=OFF -DPCRE2_BUILD_PCRE2_8=ON -DPCRE2_BUILD_PCRE2_16=ON -DPCRE2_BUILD_PCRE2_32=ON ../
+cmake $CMAKE_PARAM -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-fPIC -I$DST/include" -DCMAKE_CXX_FLAGS="-fPIC -I$DST/include" -DCMAKE_EXE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath,$DST/lib" -DCMAKE_MODULE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath,$DST/lib" -DCMAKE_SHARED_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath,$DST/lib" -DCMAKE_STATIC_LINKER_FLAGS="" -DCMAKE_INSTALL_LIBDIR=$DST/lib -DCMAKE_INSTALL_PREFIX=$DST -DCMAKE_PREFIX_PATH=$DST -DPCRE2_BUILD_TESTS=OFF -DPCRE2_BUILD_PCRE2_8=ON -DPCRE2_BUILD_PCRE2_16=ON -DPCRE2_BUILD_PCRE2_32=ON ../
 make VERBOSE=1 -j${CPU_COUNT}
 make install
 cd ..

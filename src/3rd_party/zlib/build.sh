@@ -7,8 +7,6 @@ set -x
 
 DST=$CUR_DIR/../../../${PLATFORM}/local
 DST_C=$(echo $DST | sed 's/\//\\\//g')
-#CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
-CPU_COUNT=4
 
 mkdir -p ${CUR_DIR}/../../../build
 cd ${CUR_DIR}/../../../build
@@ -20,6 +18,9 @@ export PKG_CONFIG_PATH=$DST/lib/pkgconfig:$PKG_CONFIG_PATH
 
 cp -r $CUR_DIR/pkg/ zlib-1.2.11
 cd zlib-1.2.11
+if [ "$(uname -s)" = "Darwin" ]; then
+  perl -pi -e 's/defined\(MACOS\) \|\| defined\(TARGET_OS_MAC\)/defined(MACOS)/g' zutil.h
+fi
 CFLAGS="-I$DST/include/ $PARAM" CPPFLAGS="-I$DST/include/ $PARAM" CXXFLAGS="-I$DST/include/ $PARAM" LDFLAGS="-L$DST/lib $PARAM_LD -lz -lpthread -ldl" CC=${CROSS_COMPILE}gcc CXX=${CROSS_COMPILE}g++ AR=${CROSS_COMPILE}ar STRIP=${CROSS_COMPILE}strip RANLIB=${CROSS_COMPILE}ranlib LD=${CROSS_COMPILE}ld ./configure --prefix=$DST --static
 make
 make install

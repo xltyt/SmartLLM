@@ -6,7 +6,11 @@ set -x
 
 DST=$CUR_DIR/../../../${PLATFORM}/local
 DST_C=$(echo $DST | sed 's/\//\\\//g')
-CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
+if [ "$(uname -s)" = "Darwin" ]; then
+  CPU_COUNT=2
+else
+  CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
+fi
 #export PATH=$DST/bin:$PATH
 export LD_LIBRARY_PATH=$DST/lib:$LD_LIBRARY_PATH
 export PKG_CONFIG_PATH=$DST/lib/pkgconfig:$PKG_CONFIG_PATH

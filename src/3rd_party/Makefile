@@ -8,7 +8,8 @@ all : prep
 
 .PHONY: prep
 
-PLATFORM ?= amd64
+PLATFORM ?= $(if $(filter aarch64 arm64,$(ARCH)),arm,amd64)
+MODE ?= cpu
 
 prep:
 	@mkdir -p ../../$(PLATFORM)/bin
@@ -25,20 +26,25 @@ prep:
 	@if [ ! -d ../../$(PLATFORM)/local/include/glog ]; then               cd glog && PLATFORM=$(PLATFORM) sh build.sh; fi
 	@if [ ! -d ../../$(PLATFORM)/local/include/google/protobuf ]; then    cd protobuf && PLATFORM=$(PLATFORM) sh build.sh; fi
 	@if [ ! -d ../../$(PLATFORM)/local/include/brpc ]; then               cd brpc && PLATFORM=$(PLATFORM) bash build.sh; fi
+ifneq ($(filter cpu gpu npu,$(MODE)),)
 ifeq ($(PLATFORM),amd64)
 	@if [ ! -d ../../$(PLATFORM)/local/intel ]; then                      cd blas && PLATFORM=$(PLATFORM) bash build.sh; fi
 else
 	@if [ ! -d ../../$(PLATFORM)/local/include/openblas ]; then           cd blas && PLATFORM=$(PLATFORM) bash build.sh; fi
 endif
-ifeq ($(PLATFORM),amd64)
-	@if [ ! -d ../../$(PLATFORM)/local/torch/gpu/12.2/include ]; then     cd torch && PLATFORM=$(PLATFORM) bash build.sh; fi
+ifneq ($(filter gpu,$(MODE)),)
+	@if [ ! -d ../../$(PLATFORM)/local/torch/cpu/include ] || [ ! -d ../../$(PLATFORM)/local/torch/gpu/12.2/include ]; then cd torch && MODE=gpu PLATFORM=$(PLATFORM) bash build.sh; fi
 else
-	@if [ ! -d ../../$(PLATFORM)/local/torch/cpu/include ]; then          cd torch && PLATFORM=$(PLATFORM) bash build.sh; fi
+	@if [ ! -d ../../$(PLATFORM)/local/torch/cpu/include ]; then          cd torch && MODE=cpu PLATFORM=$(PLATFORM) bash build.sh; fi
 endif
-ifeq ($(PLATFORM),arm)
-  ifeq ($(ARCH), aarch64)
+endif
+ifneq ($(filter hip,$(MODE)),)
+ifndef TORCH_ROOT
+	@if [ ! -f ../../$(PLATFORM)/local/torch/hip/lib/libtorch_hip.so ]; then cd torch && MODE=hip PLATFORM=$(PLATFORM) bash build.sh; fi
+endif
+endif
+ifneq ($(filter npu,$(MODE)),)
 	@if [ ! -d ../../$(PLATFORM)/local/torch_npu/include ]; then          cd torch_npu && PLATFORM=$(PLATFORM) bash build.sh; fi
-  endif
 endif
 	@if [ ! -d ../../$(PLATFORM)/local/include/eigen3 ]; then             cd eigen && PLATFORM=$(PLATFORM) bash build.sh; fi
 	@if [ ! -f ../../$(PLATFORM)/local/include/safetensors.hh ]; then     cd safetensors-cpp && PLATFORM=$(PLATFORM) bash build.sh; fi

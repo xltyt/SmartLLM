@@ -11,21 +11,39 @@ all : prep
 # pip install setuptools PyYAML typing_extensions --index-url https://mirrors.aliyun.com/pypi/simple/
 # apt install clang-tidy
 
+PLATFORM ?= $(if $(filter aarch64 arm64,$(ARCH)),arm,amd64)
+MODE ?= auto
+
+# Accept either the runtime tools or a development kit on a build host.
+AVAILABLE := cpu
+ifeq ($(PLATFORM),amd64)
+  CUDA_HOME ?= $(or $(CUDA_PATH),/usr/local/cuda-12.2)
+  ROCM_HOME ?= $(or $(ROCM_PATH),/opt/rocm)
+  ifneq ($(shell command -v nvidia-smi || command -v nvcc)$(wildcard $(CUDA_HOME)/bin/nvcc $(CUDA_HOME)/include/cuda_runtime.h /usr/local/cuda/bin/nvcc),)
+    AVAILABLE += gpu
+  endif
+  ifneq ($(shell command -v amd-smi || command -v hipcc)$(wildcard $(ROCM_HOME)/bin/hipcc $(ROCM_HOME)/include/hip/hip_runtime.h $(TORCH_ROOT)/lib/libtorch_hip.so),)
+    AVAILABLE += hip
+  endif
+else ifneq ($(filter aarch64 arm64,$(ARCH)),)
+  CANN_HOME ?= $(or $(ASCEND_HOME_PATH),$(ASCEND_TOOLKIT_HOME),/usr/local/Ascend/ascend-toolkit/latest)
+  ifneq ($(shell command -v npu-smi || command -v atc)$(wildcard $(CANN_HOME)/include/acl/acl.h $(CANN_HOME)/bin/atc),)
+    AVAILABLE += npu
+  endif
+endif
+
+ifeq ($(MODE),auto)
+  BUILD_MODES := $(AVAILABLE)
+else
+  BUILD_MODES := $(or $(filter $(MODE),$(AVAILABLE)),cpu)
+endif
+
 prep:
-ifeq ($(ARCH), x86_64)
-	@echo "\033[32m=====> Build amd64...\033[0m"
-	make -C 3rd_party
-	make -C common -j$(CPU_COUNT)
-	make -C search -j$(CPU_COUNT)
-	MODE=gpu make -j16 -C search -j$(CPU_COUNT)
-endif
-	@echo "\033[32m=====> Build arm...\033[0m"
-	PLATFORM=arm make -C 3rd_party
-	PLATFORM=arm make -C common -j$(CPU_COUNT)
-	PLATFORM=arm make -C search -j$(CPU_COUNT)
-ifeq ($(ARCH), aarch64)
-	MODE=npu PLATFORM=arm make -j16 -C search -j$(CPU_COUNT)
-endif
+	$(MAKE) -C 3rd_party PLATFORM=$(PLATFORM) MODE="$(BUILD_MODES)"
+	$(MAKE) -C common PLATFORM=$(PLATFORM) -j$(CPU_COUNT)
+	@set -e; for mode in $(BUILD_MODES); do \
+	  $(MAKE) -C search PLATFORM=$(PLATFORM) MODE=$$mode -j$(CPU_COUNT); \
+	done
 	@echo "\033[32m=====> Build Done\033[0m"
 
 clean:

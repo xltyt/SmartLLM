@@ -6,7 +6,11 @@ set -x
 
 DST=$CUR_DIR/../../../${PLATFORM}/local
 DST_C=$(echo $DST | sed 's/\//\\\//g')
-CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
+if [ "$(uname -s)" = "Darwin" ]; then
+  CPU_COUNT=2
+else
+  CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
+fi
 
 mkdir -p ${CUR_DIR}/../../../build
 cd ${CUR_DIR}/../../../build
@@ -19,8 +23,8 @@ export PKG_CONFIG_PATH=$DST/lib/pkgconfig:$PKG_CONFIG_PATH
 export GFLAGS_VERSION=2.2.1
 cp -r $CUR_DIR/../gflags/pkg gflags-${GFLAGS_VERSION}
 cd gflags-${GFLAGS_VERSION}
-mkdir build
-cd build
+mkdir cmake-build
+cd cmake-build
 if [ "$PLATFORM" = "arm" ]; then
   cmake -DCMAKE_C_COMPILER=${CROSS_COMPILE}gcc -DCMAKE_CXX_COMPILER=${CROSS_COMPILE}g++ -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-fPIC -I$DST/include" -DCMAKE_CXX_FLAGS="-fPIC -I$DST/include" -DCMAKE_INSTALL_LIBDIR=$DST/lib -DCMAKE_INSTALL_PREFIX=$DST ../
 else

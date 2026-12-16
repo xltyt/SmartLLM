@@ -7,12 +7,19 @@ set -x
 
 DST=$CUR_DIR/../../../${PLATFORM}/local
 DST_C=$(echo $DST | sed 's/\//\\\//g')
-#CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
-CPU_COUNT=8
+if [ "$(uname -s)" = "Darwin" ]; then
+  CPU_COUNT=2
+else
+  #CPU_COUNT=$(cat /proc/cpuinfo | grep "processor" | awk -F": " '{print $2}' | wc -l)
+  CPU_COUNT=8
+fi
 
 mkdir -p ${CUR_DIR}/../../../build
 cd ${CUR_DIR}/../../../build
 
+export PATH=$DST/bin:$PATH
+export LD_LIBRARY_PATH=$DST/lib:$LD_LIBRARY_PATH
+export PKG_CONFIG_PATH=$DST/lib/pkgconfig:$PKG_CONFIG_PATH
 . $CUR_DIR/../build_conf.sh
 
 if [ "$PLATFORM" = "arm" ]; then
@@ -24,6 +31,14 @@ if [ "$PLATFORM" = "arm" ]; then
   #mv $DST/openblas/lib/cmake/* $DST/lib/cmake/
   #mv $DST/openblas/lib/pkgconfig/* $DST/lib/pkgconfig/
   #rm -rf $DST/openblas
+  if [ "$(uname -s)" = "Darwin" ]; then
+    OMP_ROOT=$(brew --prefix libomp)
+    export CPATH="$OMP_ROOT/include:$CPATH"
+    export LIBRARY_PATH="$OMP_ROOT/lib:$LIBRARY_PATH"
+    CMAKE_PARAM="$CMAKE_PARAM -DCMAKE_PREFIX_PATH=$OMP_ROOT"
+    CMAKE_PARAM="$CMAKE_PARAM -DCMAKE_POLICY_DEFAULT_CMP0025=NEW"
+  fi
+  export OMP_LDFLAGS="-L$OMP_ROOT/lib -lomp"
   export OPENBLAS_VERSION=0.3.23
   cp -r $CUR_DIR/pkg/ OpenBLAS-${OPENBLAS_VERSION}
   cd OpenBLAS-${OPENBLAS_VERSION}
@@ -33,9 +48,9 @@ if [ "$PLATFORM" = "arm" ]; then
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_FLAGS="-fPIC -I$DST/include" \
     -DCMAKE_CXX_FLAGS="-fPIC -I$DST/include" \
-    -DCMAKE_EXE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath=$DST/lib" \
-    -DCMAKE_MODULE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath=$DST/lib" \
-    -DCMAKE_SHARED_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath=$DST/lib" \
+    -DCMAKE_EXE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath,$DST/lib $OMP_LDFLAGS" \
+    -DCMAKE_MODULE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath,$DST/lib $OMP_LDFLAGS" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath,$DST/lib $OMP_LDFLAGS" \
     -DCMAKE_STATIC_LINKER_FLAGS="" \
     -DCMAKE_INSTALL_LIBDIR=$DST/lib \
     -DCMAKE_INSTALL_PREFIX=$DST/ \
@@ -58,9 +73,9 @@ else
   #  -DCMAKE_BUILD_TYPE=Release \
   #  -DCMAKE_C_FLAGS="-fPIC -I$DST/include" \
   #  -DCMAKE_CXX_FLAGS="-fPIC -I$DST/include" \
-  #  -DCMAKE_EXE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath=$DST/lib" \
-  #  -DCMAKE_MODULE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath=$DST/lib" \
-  #  -DCMAKE_SHARED_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath=$DST/lib" \
+  #  -DCMAKE_EXE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath,$DST/lib" \
+  #  -DCMAKE_MODULE_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath,$DST/lib" \
+  #  -DCMAKE_SHARED_LINKER_FLAGS="-L$DST/lib -lstdc++ -lm -lpthread -ldl -Wl,-rpath,$DST/lib" \
   #  -DCMAKE_STATIC_LINKER_FLAGS="" \
   #  -DCMAKE_INSTALL_LIBDIR=$DST/lib \
   #  -DCMAKE_INSTALL_PREFIX=$DST/ \

@@ -1,0 +1,79 @@
+#ifndef _QWEN3_5_H__
+#define _QWEN3_5_H__
+
+#include <torch/torch.h>
+
+class Qwen35RMSNorm : public torch::nn::Module {
+public:
+  Qwen35RMSNorm(int hidden_size, float eps, torch::TensorOptions tensor_options);
+  torch::Tensor forward(const torch::Tensor& x);
+
+private:
+  torch::Tensor _weight;
+  float _eps;
+};
+
+class Qwen35RMSNormGated : public torch::nn::Module {
+public:
+  Qwen35RMSNormGated(int hidden_size, float eps, torch::TensorOptions tensor_options);
+  torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& gate);
+
+private:
+  torch::Tensor _weight;
+  float _eps;
+};
+
+class Qwen35GatedDeltaNet : public torch::nn::Module {
+public:
+  Qwen35GatedDeltaNet(
+    int hidden_size,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int conv_kernel_size,
+    float rms_norm_eps,
+    torch::TensorOptions tensor_options
+    );
+  torch::Tensor forward(const torch::Tensor& hidden_states);
+
+private:
+  int _head_k_dim;
+  int _head_v_dim;
+  int _key_dim;
+  int _value_dim;
+  int _num_key_value_groups;
+  torch::nn::Linear in_proj_qkv{nullptr};
+  torch::nn::Linear in_proj_z{nullptr};
+  torch::nn::Linear in_proj_b{nullptr};
+  torch::nn::Linear in_proj_a{nullptr};
+  torch::nn::Conv1d conv1d{nullptr};
+  torch::Tensor dt_bias;
+  torch::Tensor A_log;
+  std::shared_ptr<Qwen35RMSNormGated> norm{nullptr};
+  torch::nn::Linear out_proj{nullptr};
+};
+
+class Qwen35DecoderLayer : public torch::nn::Module {
+public:
+  Qwen35DecoderLayer(int hidden_size, float rms_norm_eps, torch::TensorOptions tensor_options);
+  std::shared_ptr<Qwen35RMSNorm> input_layernorm{nullptr};
+};
+
+class Qwen35Model : public torch::nn::Module {
+public:
+  Qwen35Model(
+    int vocab_size,
+    int hidden_size,
+    torch::TensorOptions tensor_options = torch::TensorOptions(),
+    float rms_norm_eps = 1e-6
+    );
+
+private:
+  torch::nn::Embedding embed_tokens{nullptr};
+  torch::nn::ModuleList layers{nullptr};
+};
+
+#endif
+
+/* vim: set expandtab nu ts=2 sw=2 sts=2: */

@@ -17,7 +17,9 @@ ifeq ($(PLATFORM),arm)
     BUILD_MODULE_NAME=llm_service_arm
   endif
 else
-  ifeq ($(MODE),gpu)
+  ifeq ($(MODE),hip)
+    BUILD_MODULE_NAME=llm_service_hip
+  else ifeq ($(MODE),gpu)
 	BUILD_MODULE_NAME=llm_service_gpu_$(CUDA_VERSION)
   else
     BUILD_MODULE_NAME=llm_service
@@ -50,7 +52,14 @@ else
 endif
 
 TORCH_INCLUDE =
-ifeq ($(MODE),gpu)
+ifeq ($(MODE),hip)
+  ROCM_HOME ?= $(if $(ROCM_PATH),$(ROCM_PATH),/opt/rocm)
+  TORCH_ROOT ?= $(THIRD_DIR)/torch/hip
+  TORCH_CXX11_ABI ?= 1
+  TORCH_INCLUDE = -I$(ROCM_HOME)/include
+  TORCH_LIB = -Wl,--no-as-needed -ltorch_hip -lc10_hip -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
+  TORCH_LIB += -L$(ROCM_HOME)/lib -lamdhip64 -Wl,-rpath,$(ROCM_HOME)/lib -Wl,-rpath,$(TORCH_ROOT)/lib
+else ifeq ($(MODE),gpu)
   TORCH_ROOT = $(THIRD_DIR)/torch/gpu/$(CUDA_VERSION)
   TORCH_LIB = -Wl,--no-as-needed -ltorch_cuda -lc10_cuda -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
 else 
@@ -65,7 +74,7 @@ else
     TORCH_INCLUDE += -I$(CANN_HOME)/include
   else
     TORCH_ROOT = $(THIRD_DIR)/torch/cpu
-    TORCH_LIB = -ltorch_cpu -ltorch -lc10
+    TORCH_LIB = -ltorch_cpu -ltorch -lc10 -Wl,-rpath,'$$ORIGIN/../local/torch/cpu/lib'
   endif
 endif
 
@@ -135,7 +144,13 @@ ifeq ($(MODE),npu)
   CFLAGS += -include $(CANN_HOME)/include/acl/acl.h
   CFLAGS += -DUSE_NPU=1 -DMY_CANN_VERSION=\"$(CANN_VERSION)\" -DGLIBCXX_USE_CXX11_ABI=1
 endif
-CFLAGS    += -O2 -g -std=c++17 -fopenmp -static-libstdc++ -static-libgcc
+CXX_STANDARD ?= $(if $(filter hip,$(MODE)),c++20,c++17)
+CFLAGS    += -O2 -g -std=$(CXX_STANDARD) -fopenmp
+ifeq ($(MODE),hip)
+  CFLAGS += -DUSE_HIP=1 -DUSE_ROCM=1 -D__HIP_PLATFORM_AMD__=1 -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_CXX11_ABI)
+else
+  CFLAGS += -static-libstdc++ -static-libgcc
+endif
 ifeq ($(PLATFORM),amd64)
   CFLAGS += -mavx -mavx2
   #CFLAGS += -march=native
@@ -144,8 +159,8 @@ CFLAGS	  += -DNDEBUG -DFORTIFY_SOURCE=2 -fPIC
 CFLAGS	  += -Wno-deprecated-declarations
 #CFLAGS    += -DMKL_ILP64 -m64 -I${MKLROOT}/include
 LIBPATHS  +=
-CPPFLAGS  = $(CFLAGS) -std=c++17
-CXXFLAGS  = $(CFLAGS) -std=c++17
+CPPFLAGS  = $(CFLAGS) -std=$(CXX_STANDARD)
+CXXFLAGS  = $(CFLAGS) -std=$(CXX_STANDARD)
 
 SOURCES += \
   utils/model_utils.o \
@@ -191,6 +206,8 @@ endif
 ifeq ($(MODE),gpu)
   TEST_LAYERS_MODULE_NAME=test_layers_gpu_$(CUDA_VERSION)
   TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3_gpu_$(CUDA_VERSION)
+  TEST_MODEL_QWEN3_5_MODULE_NAME=test_model_qwen3_5_gpu_$(CUDA_VERSION)
+  TEST_GDN_MODULE_NAME=test_gdn_gpu_$(CUDA_VERSION)
   TEST_RUNNER_MODULE_NAME=test_runner_gpu_$(CUDA_VERSION)
   TEST_KV_CACHE_MODULE_NAME=test_kv_cache_gpu_$(CUDA_VERSION)
   TEST_GRAPH_MODULE_NAME=test_graph_gpu_$(CUDA_VERSION)
@@ -198,23 +215,38 @@ else
   ifeq ($(MODE),npu)
     TEST_LAYERS_MODULE_NAME=test_layers_npu_$(CANN_VERSION)
     TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3_npu_$(CANN_VERSION)
+    TEST_MODEL_QWEN3_5_MODULE_NAME=test_model_qwen3_5_npu_$(CANN_VERSION)
+    TEST_GDN_MODULE_NAME=test_gdn_npu_$(CANN_VERSION)
     TEST_RUNNER_MODULE_NAME=test_runner_npu_$(CANN_VERSION)
     TEST_KV_CACHE_MODULE_NAME=test_kv_cache_npu_$(CANN_VERSION)
     TEST_GRAPH_MODULE_NAME=test_graph_npu_$(CANN_VERSION)
   else
     TEST_LAYERS_MODULE_NAME=test_layers
     TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3
+    TEST_MODEL_QWEN3_5_MODULE_NAME=test_model_qwen3_5
+    TEST_GDN_MODULE_NAME=test_gdn
     TEST_RUNNER_MODULE_NAME=test_runner
     TEST_KV_CACHE_MODULE_NAME=test_kv_cache
     TEST_GRAPH_MODULE_NAME=test_graph
   endif
 endif
 TEST_MODEL_UTILS_MODULE_NAME=test_module_utils
+ifeq ($(MODE),hip)
+  TEST_LAYERS_MODULE_NAME=test_layers_hip
+  TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3_hip
+  TEST_MODEL_QWEN3_5_MODULE_NAME=test_model_qwen3_5_hip
+  TEST_GDN_MODULE_NAME=test_gdn_hip
+  TEST_RUNNER_MODULE_NAME=test_runner_hip
+  TEST_KV_CACHE_MODULE_NAME=test_kv_cache_hip
+  TEST_GRAPH_MODULE_NAME=test_graph_hip
+endif
 
 test: \
 	$(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_MODEL_UTILS_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) \
+	$(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) \
+	$(TEST_DIR)/$(TEST_GDN_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_KV_CACHE_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) \
@@ -244,6 +276,21 @@ $(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) : \
 	$(OBJS_DIR)/token/core_bpe.o \
 	$(OBJS_DIR)/token/tiktoken.o \
 	$(OBJS_DIR)/token/qwen_token.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(STRIP) $@
+
+$(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) : \
+	$(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o \
+	$(OBJS_DIR)/model/qwen3_5/qwen3_5.o \
+	$(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o \
+	$(OBJS_DIR)/utils/model_utils.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
+	$(STRIP) $@
+
+$(TEST_DIR)/$(TEST_GDN_MODULE_NAME) : \
+	$(OBJS_DIR)/model/qwen3_5/test_gdn.o \
+	$(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o \
+	$(OBJS_DIR)/utils/model_utils.o
 	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath=../lib -Wl,-rpath=lib -lgtest
 	$(STRIP) $@
 
@@ -291,6 +338,10 @@ $(TEST_DIR)/test_token : \
 	$(STRIP) $@
 
 # Shared cache and model declarations are used across directory boundaries.
+$(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o $(OBJS_DIR)/model/qwen3_5/qwen3_5.o: model/qwen3_5/qwen3_5.h model/qwen3_5/qwen3_5_utils.h
+$(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o: utils/model_utils.h
+$(OBJS_DIR)/model/qwen3_5/test_gdn.o $(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o: model/qwen3_5/qwen3_5_utils.h
+$(OBJS_DIR)/model/qwen3_5/test_gdn.o: utils/model_utils.h
 $(OBJS_DIR)/kv_cache.o $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_kv_cache.o $(OBJS_DIR)/test_graph.o: kv_cache.h
 $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o: model/qwen3/qwen3.h
 
@@ -327,6 +378,8 @@ clean:
 	rm -f $(OBJS_DIR)/token/test_token.o
 	rm -f $(OBJS_DIR)/utils/test_model_utils.o
 	rm -f $(OBJS_DIR)/model/qwen3/test_qwen3.o
+	rm -f $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o $(OBJS_DIR)/model/qwen3_5/qwen3_5.o
+	rm -f $(OBJS_DIR)/model/qwen3_5/test_gdn.o $(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o
 	rm -f $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_kv_cache.o $(OBJS_DIR)/test_graph.o
 	rm -rf rpc_data
 

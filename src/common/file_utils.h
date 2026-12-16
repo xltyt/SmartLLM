@@ -13,6 +13,7 @@
 #include <vector>
 #include <list>
 #include <functional>
+#include <cstdint>
 
 namespace mycommon {
   //! Determines if a file exists and could be opened. 
