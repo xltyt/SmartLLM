@@ -32,7 +32,7 @@ time_start = time.time()
 with torch.inference_mode(), patch.object(
   modeling_qwen3_5, "torch_chunk_gated_delta_rule", modeling_qwen3_5.torch_recurrent_gated_delta_rule
 ):
-  generate_ids = model.generate(ids, max_new_tokens=max_new_tokens, do_sample=False, use_cache=False, logits_to_keep=0)
+  generate_ids = model.generate(ids, max_new_tokens=max_new_tokens, do_sample=False, use_cache=False, logits_to_keep=1)
 print(f"Time[{time.time() - time_start}]")
 print(tok.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0])
 

@@ -223,7 +223,8 @@ public:
     torch::TensorOptions tensor_options = torch::TensorOptions()
     );
   torch::Tensor forward(
-    const std::vector<int64_t>& input_ids
+    const std::vector<int64_t>& input_ids,
+    int logits_to_keep = 1
     );
 
   std::shared_ptr<Qwen35Model> model{nullptr};

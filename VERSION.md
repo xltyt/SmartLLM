@@ -65,3 +65,4 @@
 | 2026-12-17 | qwen3.8: rotary embedding |
 | 2026-12-17 | qwen3.8: attention mask |
 | 2026-12-18 | qwen3.8: model + lm |
+| 2026-12-18 | qwen3.8: lm_head last logits |

@@ -515,10 +515,26 @@ Qwen35ForCausalLM::Qwen35ForCausalLM(
 }
 
 torch::Tensor Qwen35ForCausalLM::forward(
-  const std::vector<int64_t>& input_ids
+  const std::vector<int64_t>& input_ids,
+  int logits_to_keep /*= 1*/
   ) {
+  torch::NoGradGuard no_grad;
   auto hidden_states = this->model->forward(input_ids);
-  return this->lm_head(hidden_states);
+
+  int64_t seq_len = hidden_states.size(1);
+  torch::Tensor target_states;
+  if (logits_to_keep > 0 && logits_to_keep < seq_len) {
+    // 在序列维度上截取最后 logits_to_keep 个 token，形状为 [batch_size, logits_to_keep, hidden_size]。
+    target_states = hidden_states.slice(
+      1,                        // dim
+      seq_len - logits_to_keep, // start
+      seq_len                   // end
+      );
+  }
+  else {
+    target_states = hidden_states;
+  }
+  return this->lm_head(target_states);
 }
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

@@ -290,7 +290,7 @@ TEST(Model, Qwen35Lm) {
 
   torch::NoGradGuard no_grad;
   auto model = InitModel(data.at("model_dir").toStringRef());
-  auto output = model->forward(input_ids);
+  auto output = model->forward(input_ids, /*logits_to_keep=*/0);
   auto ref = data.at("logits").toTensor();
   ASSERT_EQ(output.scalar_type(), ref.scalar_type());
   ASSERT_TRUE(check_close("logits", output, ref, 1e-4, 1e-4));
@@ -324,10 +324,11 @@ TEST(Model, Qwen35Runner) {
   QwenToken token(data.at("model_dir").toStringRef());
   uint64_t time_start = mycommon::getMilliTime();
   for (int64_t step = 0; step < max_new_tokens; ++step) {
-    auto logits = model->forward(current_tokens);
+    auto logits = model->forward(current_tokens, /*logits_to_keep=*/1);
     ASSERT_EQ(logits.device(), device);
-    // 取最后一个位置的 logits，贪心生成下一个 token。
-    int64_t next_token = logits.select(1, -1).argmax(-1).item<int64_t>();
+    // 贪心生成下一个 token。
+    auto next_token_tensor = torch::argmax(logits.squeeze(0).squeeze(0), /*dim=*/-1);
+    int64_t next_token = next_token_tensor.item<int64_t>();
     current_tokens.push_back(next_token);
     LOG(INFO) << "Step[" << step << "] Token[" << next_token << "]";
     if (token.is_eos(next_token)) {
