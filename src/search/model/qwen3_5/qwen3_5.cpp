@@ -375,6 +375,58 @@ Qwen35Model::Qwen35Model(
     ));
 }
 
+Qwen35Model::Qwen35Model(
+  int vocab_size,
+  int hidden_size,
+  const std::vector<std::string>& layer_types,
+  int num_heads,
+  int num_kv_heads,
+  int head_dim,
+  int intermediate_size,
+  float rms_norm_eps,
+  int linear_num_key_heads,
+  int linear_num_value_heads,
+  int linear_key_head_dim,
+  int linear_value_head_dim,
+  int linear_conv_kernel_dim,
+  double rope_theta,
+  double partial_rotary_factor,
+  const std::vector<int64_t>& mrope_section,
+  torch::TensorOptions tensor_options
+  ) {
+  auto options = torch::nn::EmbeddingOptions(vocab_size, hidden_size)
+    ._weight(torch::empty({vocab_size, hidden_size}, tensor_options));
+  this->embed_tokens = register_module("embed_tokens", torch::nn::Embedding(options));
+
+  this->layers = register_module("layers", torch::nn::ModuleList());
+  for (const auto& layer_type : layer_types) {
+    this->layers->push_back(std::make_shared<Qwen35DecoderLayer>(
+      layer_type,
+      hidden_size,
+      intermediate_size,
+      rms_norm_eps,
+      num_heads,
+      num_kv_heads,
+      head_dim,
+      linear_num_key_heads,
+      linear_num_value_heads,
+      linear_key_head_dim,
+      linear_value_head_dim,
+      linear_conv_kernel_dim,
+      tensor_options
+      ));
+  }
+
+  this->norm = register_module("norm", std::make_shared<Qwen35RMSNorm>(hidden_size, rms_norm_eps, tensor_options));
+  this->rotary_emb = std::make_shared<Qwen35RotaryEmbedding>(
+    head_dim,
+    rope_theta,
+    partial_rotary_factor,
+    mrope_section,
+    tensor_options.device()
+    );
+}
+
 std::tuple<torch::Tensor, torch::Tensor> Qwen35Model::prepare(
   const std::vector<int64_t>& input_ids,
   int start_pos /*= 0*/
@@ -395,6 +447,78 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Model::prepare(
   position_ids = position_ids.unsqueeze(0);
 
   return std::make_tuple(inputs_embeds, position_ids);
+}
+
+torch::Tensor Qwen35Model::forward(
+  const std::vector<int64_t>& input_ids
+  ) {
+  TORCH_CHECK(rotary_emb && norm, "Model forward requires a complete model configuration");
+  TORCH_CHECK(!input_ids.empty(), "Input tokens must be nonempty");
+  auto [hidden_states, position_ids] = prepare(input_ids);
+  auto position_embeddings = this->rotary_emb->forward(hidden_states, position_ids);
+  std::optional<torch::Tensor> attention_mask = make_causal_mask(
+    input_ids.size(),
+    hidden_states.scalar_type(),
+    hidden_states.device()
+    );
+
+  for (int i = 0; i < this->layers->size(); i++) {
+    Qwen35DecoderLayer *layer = (Qwen35DecoderLayer *)this->layers[i].get();
+    // 单序列无 padding 时，只有 Self Attention 使用因果掩码。
+    hidden_states = layer->forward(hidden_states, position_embeddings, layer->self_attn ? attention_mask : std::nullopt);
+  }
+  hidden_states = this->norm->forward(hidden_states);
+  return hidden_states;
+}
+
+// ============ Top-level Model ============
+Qwen35ForCausalLM::Qwen35ForCausalLM(
+  int vocab_size,
+  int hidden_size,
+  const std::vector<std::string>& layer_types,
+  int num_heads,
+  int num_kv_heads,
+  int head_dim,
+  int intermediate_size,
+  float rms_norm_eps,
+  int linear_num_key_heads,
+  int linear_num_value_heads,
+  int linear_key_head_dim,
+  int linear_value_head_dim,
+  int linear_conv_kernel_dim,
+  double rope_theta,
+  double partial_rotary_factor,
+  const std::vector<int64_t>& mrope_section,
+  torch::TensorOptions tensor_options
+  ) {
+  auto backbone = register_module("model", std::make_shared<torch::nn::Module>());
+  this->model = backbone->register_module("language_model", std::make_shared<Qwen35Model>(
+    vocab_size,
+    hidden_size,
+    layer_types,
+    num_heads,
+    num_kv_heads,
+    head_dim,
+    intermediate_size,
+    rms_norm_eps,
+    linear_num_key_heads,
+    linear_num_value_heads,
+    linear_key_head_dim,
+    linear_value_head_dim,
+    linear_conv_kernel_dim,
+    rope_theta,
+    partial_rotary_factor,
+    mrope_section,
+    tensor_options
+    ));
+  this->lm_head = register_module("lm_head", make_linear(hidden_size, vocab_size, tensor_options));
+}
+
+torch::Tensor Qwen35ForCausalLM::forward(
+  const std::vector<int64_t>& input_ids
+  ) {
+  auto hidden_states = this->model->forward(input_ids);
+  return this->lm_head(hidden_states);
 }
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

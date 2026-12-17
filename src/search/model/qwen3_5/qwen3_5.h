@@ -98,6 +98,7 @@ private:
 
 class Qwen35DecoderLayer : public torch::nn::Module {
 public:
+  // For UT Test
   Qwen35DecoderLayer(
     int hidden_size,
     float rms_norm_eps,
@@ -159,20 +160,74 @@ private:
 
 class Qwen35Model : public torch::nn::Module {
 public:
+  // Single Layer
   Qwen35Model(
     int vocab_size,
     int hidden_size,
     torch::TensorOptions tensor_options = torch::TensorOptions(),
     float rms_norm_eps = 1e-6
     );
+  Qwen35Model(
+    int vocab_size,
+    int hidden_size,
+    const std::vector<std::string>& layer_types,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int intermediate_size,
+    float rms_norm_eps,
+    int linear_num_key_heads,
+    int linear_num_value_heads,
+    int linear_key_head_dim,
+    int linear_value_head_dim,
+    int linear_conv_kernel_dim,
+    double rope_theta,
+    double partial_rotary_factor,
+    const std::vector<int64_t>& mrope_section,
+    torch::TensorOptions tensor_options = torch::TensorOptions()
+    );
   std::tuple<torch::Tensor, torch::Tensor> prepare(
     const std::vector<int64_t>& input_ids,
     int start_pos = 0
+    );
+  torch::Tensor forward(
+    const std::vector<int64_t>& input_ids
     );
 
 private:
   torch::nn::Embedding embed_tokens{nullptr};
   torch::nn::ModuleList layers{nullptr};
+  std::shared_ptr<Qwen35RMSNorm> norm{nullptr};
+  std::shared_ptr<Qwen35RotaryEmbedding> rotary_emb{nullptr};
+};
+
+class Qwen35ForCausalLM : public torch::nn::Module {
+public:
+  Qwen35ForCausalLM(
+    int vocab_size,
+    int hidden_size,
+    const std::vector<std::string>& layer_types,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int intermediate_size,
+    float rms_norm_eps,
+    int linear_num_key_heads,
+    int linear_num_value_heads,
+    int linear_key_head_dim,
+    int linear_value_head_dim,
+    int linear_conv_kernel_dim,
+    double rope_theta,
+    double partial_rotary_factor,
+    const std::vector<int64_t>& mrope_section,
+    torch::TensorOptions tensor_options = torch::TensorOptions()
+    );
+  torch::Tensor forward(
+    const std::vector<int64_t>& input_ids
+    );
+
+  std::shared_ptr<Qwen35Model> model{nullptr};
+  torch::nn::Linear lm_head{nullptr};
 };
 
 #endif

@@ -11,7 +11,7 @@ if [ "$ARCH" = "x86_64" ]; then
 else
   ARCH_NAME=arm
 fi
-BASE=1
+export BASE=${BASE:-1}
 export FULL=${FULL:-1}
 
 set -x
@@ -54,21 +54,22 @@ for MODEL_NAME in "${MODEL_NAMES[@]}"; do
     #
     MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35AttentionMask "$@"
     #
-    #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_model.py
-    #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH ../test_model_qwen3 --gtest_filter=Model.Qwen3Model "$@"
-    #
-    #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_lm.py
-    #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH ../test_model_qwen3 --gtest_filter=Model.Qwen3Lm "$@"
-    #
-    #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_runner.py
-    #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH ../test_model_qwen3 --gtest_filter=Model.Qwen3Runner "$@"
-    
+    if [ "$FULL" = "1" ]; then
+      MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_model.py
+      MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Model "$@"
+      
+      MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_lm.py
+      MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Lm "$@"
+      
+      MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_runner.py
+      MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Runner "$@"
+      
+      NPU_TEST_BIN=${TEST_BIN}_npu_${CANN_VERSION:-9.0.0}
+      if command -v npu-smi >/dev/null && [ -x "${NPU_TEST_BIN}" ]; then
+        MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch_npu/lib/:${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${NPU_TEST_BIN}" --gtest_filter=Model.Qwen35Runner "$@"
+      fi
+    fi
   fi
-  #export OMP_NUM_THREADS=1
-  #which npu-smi &> /dev/null
-  #if [ $? -eq 0 ]; then
-  #  MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch_npu/lib/:${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH ../test_model_qwen3_npu_9.0.0 --gtest_filter='Qwen3Batch.*' "$@"
-  #fi
   cd ..
 done
 

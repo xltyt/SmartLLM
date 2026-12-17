@@ -33,6 +33,7 @@ export PKG_CONFIG_PATH=$DST/lib/pkgconfig:$PKG_CONFIG_PATH
 
 export TORCH_VERSION=2.10.0
 cp -r $CUR_DIR/pkg/ pytorch_npu
+sed -i "s/multiprocessing.cpu_count()/${CPU_COUNT}/g" pytorch_npu/build_libtorch_npu.py
 cd pytorch_npu
    
 source /data/local/conda_env.sh
@@ -41,18 +42,17 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 export _GLIBCXX_USE_CXX11_ABI=1
 
-CANN_VERSIONS=(12.2)
-for CANN_VERSION in "${CANN_VERSIONS[@]}"; do
-  if [ ! -d $DST/torch/npu/${CANN_VERSION}/lib ]; then
-    if [ "$PLATFORM" = "arm" ]; then
-      python3 build_libtorch_npu.py
-      rm -rf $DST/torch_npu
-      cp -r libtorch_npu/ $DST/torch_npu
-    else
-      echo "amd64"
-    fi
+if [ ! -d $DST/torch_npu/lib ]; then
+  if [ "$PLATFORM" = "arm" ]; then
+    python3 build_libtorch_npu.py
+    # ProcessGroupHCCL.hpp 依赖的日志头文件未被打包。
+    install -D -m 644 -t libtorch_npu/include/torch_npu/csrc/logging torch_npu/csrc/logging/{LogContext,Logger}.h
+    rm -rf $DST/torch_npu
+    cp -r libtorch_npu/ $DST/torch_npu
+  else
+    echo "amd64"
   fi
-done
+fi
 
 cd ..
 rm -rf pytorch_npu

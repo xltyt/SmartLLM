@@ -309,7 +309,10 @@ $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) : \
 	$(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o \
 	$(OBJS_DIR)/model/qwen3_5/qwen3_5.o \
 	$(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o \
-	$(OBJS_DIR)/utils/model_utils.o
+	$(OBJS_DIR)/utils/model_utils.o \
+	$(OBJS_DIR)/token/core_bpe.o \
+	$(OBJS_DIR)/token/tiktoken.o \
+	$(OBJS_DIR)/token/qwen_token.o
 	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
@@ -351,6 +354,9 @@ $(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) : \
 	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
+# Use the Protobuf headers matching the project's protoc and brpc before Torch's copy.
+$(OBJS_DIR)/search.pb.o $(OBJS_DIR)/main.o: INCLUDES := -I$(THIRD_DIR)/include/ $(INCLUDES)
+
 $(OBJS_DIR)/search.pb.o: proto/search.proto
 	$(THIRD_HOST_DIR)/bin/protoc --cpp_out=$(OBJS_DIR) --proto_path=$(CURRENT_DIR)/proto $(CURRENT_DIR)/proto/search.proto
 	$(CC) $(CPPFLAGS) $(INCLUDES) -c $(OBJS_DIR)/search.pb.cc -o $(OBJS_DIR)/search.pb.o
@@ -365,7 +371,7 @@ $(TEST_DIR)/test_token : \
 
 # Shared cache and model declarations are used across directory boundaries.
 $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o $(OBJS_DIR)/model/qwen3_5/qwen3_5.o: model/qwen3_5/qwen3_5.h model/qwen3_5/qwen3_5_utils.h
-$(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o: utils/model_utils.h
+$(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o: utils/model_utils.h token/core_bpe.h token/tiktoken.h token/qwen_token.h
 $(OBJS_DIR)/model/qwen3_5/test_gdn.o $(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o: model/qwen3_5/qwen3_5_utils.h
 $(OBJS_DIR)/model/qwen3_5/test_gdn.o: utils/model_utils.h
 $(OBJS_DIR)/kv_cache.o $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_kv_cache.o $(OBJS_DIR)/test_graph.o: kv_cache.h

@@ -64,3 +64,4 @@
 | 2026-12-16 | qwen3.8: mlp+layer(layer0/3) |
 | 2026-12-17 | qwen3.8: rotary embedding |
 | 2026-12-17 | qwen3.8: attention mask |
+| 2026-12-18 | qwen3.8: model + lm |
