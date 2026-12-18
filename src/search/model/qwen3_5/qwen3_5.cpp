@@ -1,5 +1,6 @@
 #include "qwen3_5.h"
 #include "qwen3_5_utils.h"
+#include "kv_cache.h"
 #include <cmath>
 
 Qwen35RMSNorm::Qwen35RMSNorm(int hidden_size, float eps, torch::TensorOptions tensor_options) :
@@ -106,8 +107,13 @@ Qwen35Attention::Qwen35Attention(
   int num_kv_heads,
   int head_dim,
   float rms_norm_eps,
-  torch::TensorOptions tensor_options
-  ) : _head_dim(head_dim) {
+  torch::TensorOptions tensor_options,
+  KVCache* kv_cache,
+  int kv_cache_idx
+  )
+    : _kv_cache(kv_cache),
+      _kv_cache_idx(kv_cache_idx),
+      _head_dim(head_dim) {
   TORCH_CHECK(num_kv_heads > 0 && num_heads % num_kv_heads == 0, "Invalid GQA head counts");
   _num_key_value_groups = num_heads / num_kv_heads;
   q_proj = register_module("q_proj", make_linear(hidden_size, num_heads * head_dim * 2, tensor_options));
@@ -177,7 +183,8 @@ static std::pair<torch::Tensor, torch::Tensor> eager_attention_forward(
 std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
   const torch::Tensor& hidden_states,
   const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
-  const std::optional<torch::Tensor>& attention_mask
+  const std::optional<torch::Tensor>& attention_mask,
+  int start_pos /*= 0*/
   ) {
   const auto batch_size = hidden_states.size(0);
   const auto seq_len = hidden_states.size(1);
@@ -191,6 +198,11 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
   std::tie(query, key) = apply_rotary_pos_emb(
     query, key, std::get<0>(position_embeddings), std::get<1>(position_embeddings)
     );
+
+  // 缓存旋转后的 K 和原始 V，GQA 扩展留给 eager_attention_forward。
+  if (_kv_cache) {
+    std::tie(key, value) = _kv_cache->update(_kv_cache_idx, key, value, start_pos);
+  }
 
   auto [attn_output, attn_weights] = eager_attention_forward(
     query, key, value, _num_key_value_groups, attention_mask, std::pow(_head_dim, -0.5)
@@ -230,7 +242,9 @@ Qwen35DecoderLayer::Qwen35DecoderLayer(
   int linear_key_head_dim,
   int linear_value_head_dim,
   int linear_conv_kernel_dim,
-  torch::TensorOptions tensor_options
+  torch::TensorOptions tensor_options,
+  KVCache* kv_cache,
+  int kv_cache_idx
   ) : Qwen35DecoderLayer(hidden_size, rms_norm_eps, tensor_options) {
   if (layer_type == "linear_attention") {
     linear_attn = register_module("linear_attn", std::make_shared<Qwen35GatedDeltaNet>(
@@ -252,7 +266,9 @@ Qwen35DecoderLayer::Qwen35DecoderLayer(
       num_key_value_heads,
       head_dim,
       rms_norm_eps,
-      tensor_options
+      tensor_options,
+      kv_cache,
+      kv_cache_idx
       ));
   }
   post_attention_layernorm = register_module("post_attention_layernorm", std::make_shared<Qwen35RMSNorm>(
@@ -392,14 +408,18 @@ Qwen35Model::Qwen35Model(
   double rope_theta,
   double partial_rotary_factor,
   const std::vector<int64_t>& mrope_section,
-  torch::TensorOptions tensor_options
+  torch::TensorOptions tensor_options,
+  KVCache* kv_cache
   ) {
   auto options = torch::nn::EmbeddingOptions(vocab_size, hidden_size)
     ._weight(torch::empty({vocab_size, hidden_size}, tensor_options));
   this->embed_tokens = register_module("embed_tokens", torch::nn::Embedding(options));
 
   this->layers = register_module("layers", torch::nn::ModuleList());
+  // 仅 full_attention 占用 KV Cache，按出现顺序连续编号。
+  int kv_cache_idx = 0;
   for (const auto& layer_type : layer_types) {
+    const int cache_idx = layer_type == "full_attention" ? kv_cache_idx++ : -1;
     this->layers->push_back(std::make_shared<Qwen35DecoderLayer>(
       layer_type,
       hidden_size,
@@ -413,7 +433,9 @@ Qwen35Model::Qwen35Model(
       linear_key_head_dim,
       linear_value_head_dim,
       linear_conv_kernel_dim,
-      tensor_options
+      tensor_options,
+      kv_cache,
+      cache_idx
       ));
   }
 

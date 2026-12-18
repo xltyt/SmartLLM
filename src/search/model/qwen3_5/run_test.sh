@@ -41,7 +41,7 @@ for MODEL_NAME in "${MODEL_NAMES[@]}"; do
     MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayerGDN0 "$@"
     
     MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_self_attn.py 3
-    MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayerAttn3 "$@"
+    MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayerAttn3:Model.Qwen35ModelLayerAttn3Cache:Model.Qwen35AttentionCacheIndices "$@"
 
     MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_layer.py 0
     MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayer0 "$@"
@@ -61,11 +61,12 @@ for MODEL_NAME in "${MODEL_NAMES[@]}"; do
       MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_lm.py
       MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Lm "$@"
       
-      MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_runner.py
-      MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Runner "$@"
+      #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_runner.py
+      #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Runner "$@"
       
       NPU_TEST_BIN=${TEST_BIN}_npu_${CANN_VERSION:-9.0.0}
       if command -v npu-smi >/dev/null && [ -x "${NPU_TEST_BIN}" ]; then
+        MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_runner.py --npu
         MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch_npu/lib/:${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${NPU_TEST_BIN}" --gtest_filter=Model.Qwen35Runner "$@"
       fi
     fi

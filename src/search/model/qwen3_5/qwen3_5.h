@@ -7,6 +7,8 @@
 #include <tuple>
 #include <vector>
 
+class KVCache;
+
 class Qwen35RMSNorm : public torch::nn::Module {
 public:
   Qwen35RMSNorm(int hidden_size, float eps, torch::TensorOptions tensor_options);
@@ -66,15 +68,20 @@ public:
     int num_kv_heads,
     int head_dim,
     float rms_norm_eps,
-    torch::TensorOptions tensor_options
+    torch::TensorOptions tensor_options,
+    KVCache* kv_cache = nullptr,
+    int kv_cache_idx = 0
     );
   std::tuple<torch::Tensor, torch::Tensor> forward(
     const torch::Tensor& hidden_states,
     const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
-    const std::optional<torch::Tensor>& attention_mask
+    const std::optional<torch::Tensor>& attention_mask,
+    int start_pos = 0
     );
 
 private:
+  KVCache* _kv_cache;
+  int _kv_cache_idx;
   int _head_dim;
   int _num_key_value_groups;
   torch::nn::Linear q_proj{nullptr};
@@ -117,7 +124,9 @@ public:
     int linear_key_head_dim,
     int linear_value_head_dim,
     int linear_conv_kernel_dim,
-    torch::TensorOptions tensor_options
+    torch::TensorOptions tensor_options,
+    KVCache* kv_cache = nullptr,
+    int kv_cache_idx = 0
     );
   torch::Tensor forward(
     const torch::Tensor& hidden_states,
@@ -184,7 +193,8 @@ public:
     double rope_theta,
     double partial_rotary_factor,
     const std::vector<int64_t>& mrope_section,
-    torch::TensorOptions tensor_options = torch::TensorOptions()
+    torch::TensorOptions tensor_options = torch::TensorOptions(),
+    KVCache* kv_cache = nullptr
     );
   std::tuple<torch::Tensor, torch::Tensor> prepare(
     const std::vector<int64_t>& input_ids,

@@ -309,6 +309,7 @@ $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) : \
 	$(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o \
 	$(OBJS_DIR)/model/qwen3_5/qwen3_5.o \
 	$(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o \
+	$(OBJS_DIR)/kv_cache.o \
 	$(OBJS_DIR)/utils/model_utils.o \
 	$(OBJS_DIR)/token/core_bpe.o \
 	$(OBJS_DIR)/token/tiktoken.o \
@@ -370,7 +371,7 @@ $(TEST_DIR)/test_token : \
 	$(STRIP) $@
 
 # Shared cache and model declarations are used across directory boundaries.
-$(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o $(OBJS_DIR)/model/qwen3_5/qwen3_5.o: model/qwen3_5/qwen3_5.h model/qwen3_5/qwen3_5_utils.h
+$(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o $(OBJS_DIR)/model/qwen3_5/qwen3_5.o: model/qwen3_5/qwen3_5.h model/qwen3_5/qwen3_5_utils.h kv_cache.h model/model.h
 $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o: utils/model_utils.h token/core_bpe.h token/tiktoken.h token/qwen_token.h
 $(OBJS_DIR)/model/qwen3_5/test_gdn.o $(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o: model/qwen3_5/qwen3_5_utils.h
 $(OBJS_DIR)/model/qwen3_5/test_gdn.o: utils/model_utils.h
