@@ -7,7 +7,7 @@ sys.modules["causal_conv1d"] = None
 sys.modules["fla"] = None
 
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, DynamicCache
 import os
 
 name = os.path.join(os.path.dirname(__file__), "../../../../../models", os.environ["MODEL_NAME"])
@@ -62,6 +62,18 @@ with torch.no_grad():
   hidden_states = torch.randn(1, seq_len, config.hidden_size, dtype=gdn.in_proj_qkv.weight.dtype)
   conv_input = gdn.in_proj_qkv(hidden_states).transpose(1, 2)
   conv_ref = torch.nn.functional.silu(gdn.conv1d(conv_input)[:, :, :seq_len])
+
+  # 用 Transformers 一次处理完整序列，作为 C++ 分块推理的独立参考。
+  cache = DynamicCache(config=config)
+  output = gdn(hidden_states, cache_params=cache)
+  layer_cache = cache.layers[LAYER_IDX]
+
+torch.save({
+  "input": hidden_states,
+  "output": output,
+  "conv_state": layer_cache.conv_states[0].detach().clone(),
+  "recurrent_state": layer_cache.recurrent_states[0].detach().clone(),
+}, "test_gdn_recurrent_state_%d.pt" % LAYER_IDX)
 
 torch.save({
   "input": conv_input,

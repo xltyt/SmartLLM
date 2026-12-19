@@ -46,7 +46,13 @@ public:
   // conv_state: [batch_size, conv_dim, 4]
   // kernel_size: 4
   torch::Tensor causal_conv1d(const torch::Tensor& mixed_qkv, torch::Tensor* conv_state = nullptr);
-  torch::Tensor forward(const torch::Tensor& hidden_states, torch::Tensor* conv_state = nullptr);
+  // 增量推理时由调用方为每层保存两种状态。首次传入未定义的 Tensor，后续原地更新。
+  // recurrent_state: FP32 [batch_size, num_v_heads, head_k_dim, head_v_dim]，27B 为 [B, 48, 128, 128]。
+  torch::Tensor forward(
+    const torch::Tensor& hidden_states,
+    torch::Tensor* conv_state = nullptr,
+    torch::Tensor* recurrent_state = nullptr
+    );
 
 private:
   int _head_k_dim;

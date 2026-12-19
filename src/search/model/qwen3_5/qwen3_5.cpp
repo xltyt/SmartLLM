@@ -103,10 +103,24 @@ torch::Tensor Qwen35GatedDeltaNet::causal_conv1d(
 
 torch::Tensor Qwen35GatedDeltaNet::forward(
   const torch::Tensor& hidden_states,
-  torch::Tensor* conv_state
+  torch::Tensor* conv_state,
+  torch::Tensor* recurrent_state
   ) {
   const auto batch_size = hidden_states.size(0);
   const auto seq_len = hidden_states.size(1);
+  // 在更新卷积窗口前检查历史矩阵，避免错误的 batch 或头数被广播。
+  std::optional<torch::Tensor> initial_state;
+  TORCH_CHECK(!recurrent_state || recurrent_state != conv_state, "GDN states must be distinct");
+  if (recurrent_state && recurrent_state->defined()) {
+    const int64_t shape[] = {batch_size, _value_dim / _head_v_dim, _head_k_dim, _head_v_dim};
+    TORCH_CHECK(recurrent_state->sizes() == torch::IntArrayRef(shape),
+                "Expected GDN recurrent_state shape ", torch::IntArrayRef(shape),
+                ", got ", recurrent_state->sizes());
+    TORCH_CHECK(recurrent_state->scalar_type() == torch::kFloat32, "GDN recurrent_state must be FP32");
+    TORCH_CHECK(recurrent_state->device() == hidden_states.device(), "GDN recurrent_state device mismatch");
+    initial_state = *recurrent_state;
+  }
+
   auto mixed_qkv = in_proj_qkv->forward(hidden_states).transpose(1, 2);
   auto z = in_proj_z->forward(hidden_states).reshape({-1, _head_v_dim});
   auto b = in_proj_b->forward(hidden_states);
@@ -128,16 +142,25 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
     key = key.repeat_interleave(_num_key_value_groups, 2);
   }
 
+  // Prefill 从零矩阵开始，Decode 或后续分块从上一次的最终矩阵继续递推。
   auto [output, state] = torch_recurrent_gated_delta_rule(
     query,
     key,
     value,
     g,
     beta,
-    std::nullopt,
-    false,
+    initial_state,
+    recurrent_state != nullptr,
     true
     );
+  if (recurrent_state) {
+    if (recurrent_state->defined()) {
+      recurrent_state->copy_(state.value());
+    }
+    else {
+      *recurrent_state = state.value();
+    }
+  }
   output = norm->forward(output.reshape({-1, _head_v_dim}), z);
   return out_proj->forward(output.reshape({batch_size, seq_len, _value_dim}));
 }

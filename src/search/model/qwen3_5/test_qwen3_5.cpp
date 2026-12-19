@@ -86,6 +86,23 @@ TEST(Model, Qwen35ModelLayerGDN0) {
   // Transformers uses chunked prefill. The recurrent scan can round differently in BF16.
   const double rtol = ref.scalar_type() == torch::kBFloat16 ? 1.0 / 128 : 1e-5;
   ASSERT_TRUE(check_close("out", out, ref, rtol, 1e-5));
+
+  // 复用 27B 第 0 层权重，比较短 Prefill、连续 Decode 和 Transformers 全量结果。
+  ASSERT_EQ(0, mycommon::file_read("./test_gdn_recurrent_state_0.pt", content));
+  auto cached = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end())).toGenericDict();
+  auto hidden = cached.at("input").toTensor();
+  torch::Tensor conv_state, recurrent_state;
+  auto output = torch::empty_like(hidden);
+  for (int64_t start = 0; start < hidden.size(1); ) {
+    const auto length = start == 0 ? 3 : 1;
+    auto step = gdn.forward(hidden.narrow(1, start, length), &conv_state, &recurrent_state);
+    output.narrow(1, start, length).copy_(step);
+    start += length;
+  }
+  ASSERT_EQ(recurrent_state.scalar_type(), torch::kFloat32);
+  ASSERT_TRUE(torch::equal(conv_state, cached.at("conv_state").toTensor()));
+  ASSERT_TRUE(check_close("recurrent_state", recurrent_state, cached.at("recurrent_state").toTensor(), 1e-5, 1e-6));
+  ASSERT_TRUE(check_close("cached_output", output, cached.at("output").toTensor(), rtol, 1e-5));
 }
 
 TEST(Model, Qwen35ModelLayerGDN0ConvState) {
@@ -127,6 +144,66 @@ TEST(Model, Qwen35ModelLayerGDN0ConvState) {
     }
     ASSERT_TRUE(check_close("conv_output", output, conv_ref, 1e-5, 1e-5));
   }
+}
+
+TEST(Model, Qwen35ModelLayerGDN0RecurrentState) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(42);
+  // 两个 batch、K/V 头数和维度均不同，防止矩阵方向错误被方阵掩盖。
+  auto input = torch::randn({2, 7, 12});
+  Qwen35GatedDeltaNet gdn(12, 2, 4, 3, 5, 4, 1e-6, input.options());
+  for (auto& param : gdn.parameters()) {
+    param.normal_(0, 0.2);
+  }
+  auto full = gdn.forward(input);
+  // 覆盖短前缀、刚好填满卷积窗口、长前缀，以及多 token 续算。
+  for (const auto& chunks : std::vector<std::vector<int64_t>>{
+         {1, 1, 1, 1, 1, 1, 1}, {3, 2, 2}, {4, 1, 1, 1}, {5, 1, 1}}) {
+    torch::Tensor conv_state, recurrent_state;
+    int64_t start = 0;
+    for (auto length : chunks) {
+      SCOPED_TRACE(start);
+      SCOPED_TRACE(length);
+      auto previous = recurrent_state;
+      auto step = gdn.forward(input.narrow(1, start, length), &conv_state, &recurrent_state);
+      ASSERT_TRUE(torch::allclose(step, full.narrow(1, start, length), 1e-5, 1e-6));
+      ASSERT_EQ(recurrent_state.sizes().vec(), (std::vector<int64_t>{2, 4, 3, 5}));
+      ASSERT_EQ(recurrent_state.scalar_type(), torch::kFloat32);
+      if (previous.defined()) {
+        ASSERT_EQ(previous.data_ptr(), recurrent_state.data_ptr());
+      }
+      start += length;
+      torch::Tensor ref_conv, ref_state;
+      gdn.forward(input.narrow(1, 0, start), &ref_conv, &ref_state);
+      ASSERT_TRUE(torch::allclose(conv_state, ref_conv, 1e-5, 1e-6));
+      ASSERT_TRUE(torch::allclose(recurrent_state, ref_state, 1e-5, 1e-6));
+    }
+  }
+
+  // 固定卷积历史，仅清空递推矩阵，验证下一步确实使用了历史矩阵。
+  torch::Tensor conv_state, recurrent_state;
+  gdn.forward(input.narrow(1, 0, 4), &conv_state, &recurrent_state);
+  auto same_conv = conv_state.clone();
+  auto next = input.narrow(1, 4, 1);
+  auto continued = gdn.forward(next, &conv_state, &recurrent_state);
+  torch::Tensor reset;
+  auto restarted = gdn.forward(next, &same_conv, &reset);
+  ASSERT_TRUE(torch::equal(conv_state, same_conv));
+  ASSERT_FALSE(torch::allclose(continued, restarted));
+}
+
+TEST(Model, Qwen35ModelLayerGDN0InvalidState) {
+  torch::NoGradGuard no_grad;
+  auto input = torch::zeros({2, 1, 12});
+  Qwen35GatedDeltaNet gdn(12, 2, 4, 3, 5, 4, 1e-6, input.options());
+  // 拒绝可被广播的错误 batch 和低精度矩阵，不能提前推进卷积窗口。
+  torch::Tensor conv_state;
+  ASSERT_THROW(gdn.forward(input, &conv_state, &conv_state), c10::Error);
+  auto bad = torch::zeros({1, 4, 3, 5});
+  ASSERT_THROW(gdn.forward(input, &conv_state, &bad), c10::Error);
+  bad = torch::zeros({2, 4, 3, 5}, torch::kBFloat16);
+  ASSERT_THROW(gdn.forward(input, &conv_state, &bad), c10::Error);
+  ASSERT_FALSE(conv_state.defined());
 }
 
 TEST(Model, Qwen35ModelLayerAttn3) {

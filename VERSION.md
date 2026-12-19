@@ -69,3 +69,4 @@
 | 2026-12-18 | qwen3.8: self attn增加kv cache |
 | 2026-12-19 | qwen3.8: gdn增加conv state |
 |            | 支持ppu(SAIL) |
+| 2026-12-19 | qwen3.8: gdn增加recurrent state |
