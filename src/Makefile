@@ -19,7 +19,10 @@ AVAILABLE := cpu
 ifeq ($(PLATFORM),amd64)
   CUDA_HOME ?= $(or $(CUDA_PATH),/usr/local/cuda-12.2)
   ROCM_HOME ?= $(or $(ROCM_PATH),/opt/rocm)
-  ifneq ($(shell command -v nvidia-smi || command -v nvcc)$(wildcard $(CUDA_HOME)/bin/nvcc $(CUDA_HOME)/include/cuda_runtime.h /usr/local/cuda/bin/nvcc),)
+  # SAIL also provides nvcc. Use its installed Torch without building CPU/CUDA Torch.
+  ifneq ($(shell command -v ppu-smi || command -v hgcc)$(wildcard /usr/local/PPU_SDK/bin/hgcc),)
+    AVAILABLE := sail
+  else ifneq ($(shell command -v nvidia-smi || command -v nvcc)$(wildcard $(CUDA_HOME)/bin/nvcc $(CUDA_HOME)/include/cuda_runtime.h /usr/local/cuda/bin/nvcc),)
     AVAILABLE += gpu
   endif
   ifneq ($(shell command -v amd-smi || command -v hipcc)$(wildcard $(ROCM_HOME)/bin/hipcc $(ROCM_HOME)/include/hip/hip_runtime.h $(TORCH_ROOT)/lib/libtorch_hip.so),)
@@ -34,6 +37,8 @@ endif
 
 ifeq ($(MODE),auto)
   BUILD_MODES := $(AVAILABLE)
+else ifneq ($(filter sail ppu,$(MODE)),)
+  BUILD_MODES := sail
 else
   BUILD_MODES := $(or $(filter $(MODE),$(AVAILABLE)),cpu)
 endif
@@ -50,6 +55,7 @@ clean:
 	make clean -C common
 	make clean -C search
 	MODE=gpu make clean -C search
+	MODE=sail make clean -C search
 	PLATFORM=arm make clean -C common
 	PLATFORM=arm make clean -C search
 ifeq ($(ARCH), aarch64)

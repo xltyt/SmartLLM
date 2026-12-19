@@ -41,7 +41,12 @@ public:
     float rms_norm_eps,
     torch::TensorOptions tensor_options
     );
-  torch::Tensor forward(const torch::Tensor& hidden_states);
+  // 仅缓存卷积前的 QKV。传入未定义的 Tensor 做 Prefill，后续调用原地更新。
+  // mixed_qkv: [batch_size, conv_dim, seq_len]
+  // conv_state: [batch_size, conv_dim, 4]
+  // kernel_size: 4
+  torch::Tensor causal_conv1d(const torch::Tensor& mixed_qkv, torch::Tensor* conv_state = nullptr);
+  torch::Tensor forward(const torch::Tensor& hidden_states, torch::Tensor* conv_state = nullptr);
 
 private:
   int _head_k_dim;

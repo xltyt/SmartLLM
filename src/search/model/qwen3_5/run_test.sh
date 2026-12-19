@@ -39,6 +39,7 @@ for MODEL_NAME in "${MODEL_NAMES[@]}"; do
 
     MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_gdn.py 0
     MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayerGDN0 "$@"
+    MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayerGDN0ConvState "$@"
     
     MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_self_attn.py 3
     MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelLayerAttn3:Model.Qwen35ModelLayerAttn3Cache:Model.Qwen35AttentionCacheIndices "$@"

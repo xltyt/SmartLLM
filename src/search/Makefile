@@ -4,6 +4,7 @@ DATE = $(shell date "+%Y%m%d%H")
 ARCH := $(shell uname -m)
 
 MODE ?= cpu
+SAIL_MODE := $(filter sail ppu,$(MODE))
 CUDA_VERSION ?= 12.2
 CANN_VERSION ?= 9.0.0
 CANN_HOME ?= $(if $(ASCEND_HOME_PATH),$(ASCEND_HOME_PATH),/usr/local/Ascend/ascend-toolkit/latest)
@@ -18,7 +19,9 @@ ifeq ($(PLATFORM),arm)
     BUILD_MODULE_NAME=llm_service_arm
   endif
 else
-  ifeq ($(MODE),hip)
+  ifneq ($(SAIL_MODE),)
+    BUILD_MODULE_NAME=llm_service_sail
+  else ifeq ($(MODE),hip)
     BUILD_MODULE_NAME=llm_service_hip
   else ifeq ($(MODE),gpu)
 	BUILD_MODULE_NAME=llm_service_gpu_$(CUDA_VERSION)
@@ -58,7 +61,24 @@ else
 endif
 
 TORCH_INCLUDE =
-ifeq ($(MODE),hip)
+ifneq ($(SAIL_MODE),)
+  # Prefer the local SAIL installation, then the active Python environment.
+  PYTHON ?= python3
+  ifeq ($(filter clean distclean,$(MAKECMDGOALS)),)
+    ifneq ($(wildcard $(THIRD_DIR)/torch/sail/lib/libtorch_cuda.so),)
+      TORCH_ROOT ?= $(THIRD_DIR)/torch/sail
+    endif
+    ifndef TORCH_ROOT
+      TORCH_ROOT := $(shell $(PYTHON) -c 'import os, torch; print(os.path.dirname(torch.__file__) if getattr(torch.version, "ppu", None) else "")')
+    endif
+    ifeq ($(wildcard $(TORCH_ROOT)/lib/libtorch_cuda.so),)
+      $(error MODE=sail requires PyTorch-for-SAIL. Set PYTHON or TORCH_ROOT)
+    endif
+  endif
+  TORCH_CXX11_ABI ?= 1
+  TORCH_LIB = -Wl,--no-as-needed -ltorch_cuda -lc10_cuda -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
+  TORCH_LIB += -Wl,-rpath,$(TORCH_ROOT)/lib
+else ifeq ($(MODE),hip)
   ROCM_HOME ?= $(if $(ROCM_PATH),$(ROCM_PATH),/opt/rocm)
   TORCH_ROOT ?= $(THIRD_DIR)/torch/hip
   TORCH_CXX11_ABI ?= 1
@@ -118,7 +138,7 @@ BASE_LIBS += $(THIRD_DIR)/../lib/libmycommon.a
 BASE_LIBS += \
   -L$(TORCH_ROOT)/lib $(TORCH_LIB) \
   $(CUDA_LIB) \
-  -L$(THIRD_DIR)/lib \
+  -L$(THIRD_DIR)/lib -L$(THIRD_DIR)/lib64 \
   $(ABSL_LIB) \
   -lsafetensors_cpp \
   -lboost_system -lboost_filesystem -lboost_regex \
@@ -154,7 +174,7 @@ ifeq ($(MODE),npu)
   CFLAGS += -include $(CANN_HOME)/include/acl/acl.h
   CFLAGS += -DUSE_NPU=1 -DMY_CANN_VERSION=\"$(CANN_VERSION)\" -DGLIBCXX_USE_CXX11_ABI=1
 endif
-CXX_STANDARD ?= $(if $(filter hip,$(MODE)),c++20,c++17)
+CXX_STANDARD ?= $(if $(filter hip sail ppu,$(MODE)),c++20,c++17)
 CFLAGS    += -O2 -g -std=$(CXX_STANDARD)
 ifeq ($(OS),Darwin)
   OMP_ROOT := $(shell brew --prefix libomp)
@@ -165,7 +185,10 @@ ifeq ($(OS),Darwin)
 else
   CFLAGS += -fopenmp
 endif
-ifeq ($(MODE),hip)
+ifneq ($(SAIL_MODE),)
+  # Select glog before torch/cuda.h includes c10/util/Exception.h.
+  CFLAGS += -DUSE_SAIL=1 -DC10_USE_GLOG= -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_CXX11_ABI)
+else ifeq ($(MODE),hip)
   CFLAGS += -DUSE_HIP=1 -DUSE_ROCM=1 -D__HIP_PLATFORM_AMD__=1 -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_CXX11_ABI)
 else ifneq ($(OS),Darwin)
   CFLAGS += -static-libstdc++ -static-libgcc
@@ -257,7 +280,18 @@ else
   endif
 endif
 TEST_MODEL_UTILS_MODULE_NAME=test_module_utils
-ifeq ($(MODE),hip)
+TEST_TOKEN_MODULE_NAME=test_token
+ifneq ($(SAIL_MODE),)
+  TEST_LAYERS_MODULE_NAME=test_layers_sail
+  TEST_MODEL_UTILS_MODULE_NAME=test_module_utils_sail
+  TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3_sail
+  TEST_MODEL_QWEN3_5_MODULE_NAME=test_model_qwen3_5_sail
+  TEST_GDN_MODULE_NAME=test_gdn_sail
+  TEST_RUNNER_MODULE_NAME=test_runner_sail
+  TEST_KV_CACHE_MODULE_NAME=test_kv_cache_sail
+  TEST_GRAPH_MODULE_NAME=test_graph_sail
+  TEST_TOKEN_MODULE_NAME=test_token_sail
+else ifeq ($(MODE),hip)
   TEST_LAYERS_MODULE_NAME=test_layers_hip
   TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3_hip
   TEST_MODEL_QWEN3_5_MODULE_NAME=test_model_qwen3_5_hip
@@ -276,7 +310,7 @@ test: \
 	$(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_KV_CACHE_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) \
-	$(TEST_DIR)/test_token
+	$(TEST_DIR)/$(TEST_TOKEN_MODULE_NAME)
 
 $(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) : \
 	$(OBJS_DIR)/layers/test_layers.o \
@@ -362,7 +396,7 @@ $(OBJS_DIR)/search.pb.o: proto/search.proto
 	$(THIRD_HOST_DIR)/bin/protoc --cpp_out=$(OBJS_DIR) --proto_path=$(CURRENT_DIR)/proto $(CURRENT_DIR)/proto/search.proto
 	$(CC) $(CPPFLAGS) $(INCLUDES) -c $(OBJS_DIR)/search.pb.cc -o $(OBJS_DIR)/search.pb.o
 
-$(TEST_DIR)/test_token : \
+$(TEST_DIR)/$(TEST_TOKEN_MODULE_NAME) : \
 	$(OBJS_DIR)/token/test_token.o \
 	$(OBJS_DIR)/token/core_bpe.o \
 	$(OBJS_DIR)/token/tiktoken.o \

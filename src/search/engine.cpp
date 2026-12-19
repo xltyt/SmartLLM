@@ -12,7 +12,7 @@
 #include <acl/acl_prof.h>
 #include <filesystem>
 #include <csignal>
-#elif USE_GPU
+#elif USE_GPU || USE_SAIL
 #include <torch/cuda.h>
 #endif
 #include <string_utils.h>
@@ -358,7 +358,7 @@ void Engine::run(
     }
 #if USE_NPU
     torch::npu::synchronize();
-#elif USE_GPU
+#elif USE_GPU || USE_SAIL
     torch::cuda::synchronize();
 #endif
     ready.set_value();

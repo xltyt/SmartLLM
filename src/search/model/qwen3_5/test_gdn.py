@@ -55,4 +55,24 @@ torch.save({
   "eps": config.rms_norm_eps,
 }, "test_gdn_%d.pt" % LAYER_IDX)
 
+# 单独生成多 token 的全量卷积参考，供 C++ 验证 Prefill 和连续 Decode。
+with torch.no_grad():
+  torch.manual_seed(42)
+  seq_len = config.linear_conv_kernel_dim + 3
+  hidden_states = torch.randn(1, seq_len, config.hidden_size, dtype=gdn.in_proj_qkv.weight.dtype)
+  conv_input = gdn.in_proj_qkv(hidden_states).transpose(1, 2)
+  conv_ref = torch.nn.functional.silu(gdn.conv1d(conv_input)[:, :, :seq_len])
+
+torch.save({
+  "input": conv_input,
+  "ref": conv_ref,
+  "weight": gdn.conv1d.weight.detach(),
+  "hidden_size": config.hidden_size,
+  "num_k_heads": config.linear_num_key_heads,
+  "num_v_heads": config.linear_num_value_heads,
+  "head_k_dim": config.linear_key_head_dim,
+  "head_v_dim": config.linear_value_head_dim,
+  "eps": config.rms_norm_eps,
+}, "test_gdn_conv_state_%d.pt" % LAYER_IDX)
+
 # vim: set expandtab ts=4 sw=4 sts=4:

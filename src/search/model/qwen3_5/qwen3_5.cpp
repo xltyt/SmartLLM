@@ -1,6 +1,7 @@
 #include "qwen3_5.h"
 #include "qwen3_5_utils.h"
 #include "kv_cache.h"
+#include <algorithm>
 #include <cmath>
 
 Qwen35RMSNorm::Qwen35RMSNorm(int hidden_size, float eps, torch::TensorOptions tensor_options) :
@@ -67,7 +68,43 @@ Qwen35GatedDeltaNet::Qwen35GatedDeltaNet(
   out_proj = register_module("out_proj", make_linear(_value_dim, hidden_size, tensor_options));
 }
 
-torch::Tensor Qwen35GatedDeltaNet::forward(const torch::Tensor& hidden_states) {
+torch::Tensor Qwen35GatedDeltaNet::causal_conv1d(
+  const torch::Tensor& mixed_qkv,
+  torch::Tensor* conv_state
+  ) {
+  const auto seq_len = mixed_qkv.size(2);
+  const auto kernel_size = conv1d->weight.size(2);
+  if (conv_state && conv_state->defined()) {
+    // Decode：拼接历史输入，更新窗口，只保留新增位置的卷积输出。
+    // conv_state [batch_size, conv_dim, kernel_size] 与 mixed_qkv [batch_size, conv_dim, seq_len] 沿时间轴拼接。
+    auto input = torch::cat({*conv_state, mixed_qkv}, 2);
+    conv_state->copy_(input.slice(2, -kernel_size));
+    // 无填充，out 为 [batch_size, conv_dim, seq_len + 1]。27B 单 token 解码时为 [batch_size, 10240, 2]。
+    auto out = torch::nn::functional::conv1d(
+      // [batch_size, conv_dim, kernel_size + seq_len]，27B 单 token 解码时为 [batch_size, 10240, 5]
+      input,
+      // [conv_dim, 1, kernel_size]，27B 为 [10240, 1, 4]
+      conv1d->weight,
+      // conv_dim 组，每组一个通道
+      torch::nn::functional::Conv1dFuncOptions().groups(input.size(1))
+      );
+    // 丢弃首个旧位置，保留本次输入对应的 [batch_size, conv_dim, seq_len]。
+    return torch::silu(out.slice(2, -seq_len));
+  }
+  if (conv_state) {
+    // Prefill：保留末尾 kernel_size 个位置，短序列左侧补零。
+    const auto keep = std::min(seq_len, kernel_size);
+    *conv_state = mixed_qkv.new_zeros({mixed_qkv.size(0), mixed_qkv.size(1), kernel_size});
+    conv_state->slice(2, -keep).copy_(mixed_qkv.slice(2, -keep));
+  }
+  // 两侧各填充 kernel_size - 1 个零，卷积后 [batch_size, C, seq_len + kernel_size - 1]，取前 seq_len 个位置得到 [batch_size, C, seq_len]。
+  return torch::silu(conv1d->forward(mixed_qkv).narrow(2, 0, seq_len));
+}
+
+torch::Tensor Qwen35GatedDeltaNet::forward(
+  const torch::Tensor& hidden_states,
+  torch::Tensor* conv_state
+  ) {
   const auto batch_size = hidden_states.size(0);
   const auto seq_len = hidden_states.size(1);
   auto mixed_qkv = in_proj_qkv->forward(hidden_states).transpose(1, 2);
@@ -75,7 +112,11 @@ torch::Tensor Qwen35GatedDeltaNet::forward(const torch::Tensor& hidden_states) {
   auto b = in_proj_b->forward(hidden_states);
   auto a = in_proj_a->forward(hidden_states);
 
-  mixed_qkv = torch::silu(conv1d->forward(mixed_qkv).narrow(2, 0, seq_len)).transpose(1, 2);
+  // Conv State
+  // causal_conv1d 输入和输出均为 [batch_size, conv_dim, seq_len]，转置后为 [batch_size, seq_len, conv_dim]。
+  mixed_qkv = causal_conv1d(mixed_qkv, conv_state).transpose(1, 2);
+
+  //
   auto qkv = mixed_qkv.split_with_sizes({_key_dim, _key_dim, _value_dim}, -1);
   auto query = qkv[0].reshape({batch_size, seq_len, -1, _head_k_dim});
   auto key = qkv[1].reshape({batch_size, seq_len, -1, _head_k_dim});

@@ -18,7 +18,7 @@ DEFINE_bool(ipv6, false, "");
 DEFINE_string(model_path, "", "Model directory");
 #if USE_NPU
 DEFINE_string(device, "npu:0", "Inference device");
-#elif USE_GPU
+#elif USE_GPU || USE_SAIL
 DEFINE_string(device, "cuda:0", "Inference device");
 #else
 DEFINE_string(device, "cpu", "Inference device");

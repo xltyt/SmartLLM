@@ -23,6 +23,8 @@ export BOOST_VERSION=1_69_0
 set +e
 cp -r $CUR_DIR/pkg/ boost_${BOOST_VERSION}
 cd boost_${BOOST_VERSION}
+# Recent glibc expands PTHREAD_STACK_MIN to sysconf(), which cannot be used in #if.
+perl -pi -e 's/^#if PTHREAD_STACK_MIN > 0$/#ifdef PTHREAD_STACK_MIN/' libs/thread/include/boost/thread/pthread/thread_data.hpp
 ./bootstrap.sh --prefix=$DST --libdir=$DST/lib
 if [ "$(uname -s)" = "Darwin" ]; then
   ./bjam install toolset=clang --without-python link=static runtime-link=static threading=multi cxxflags="$PARAM" cflags="$PARAM" linkflags="$PARAM" release -d2 -j$CPU_COUNT --prefix=$DST --libdir=$DST/lib

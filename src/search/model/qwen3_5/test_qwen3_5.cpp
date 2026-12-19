@@ -88,6 +88,47 @@ TEST(Model, Qwen35ModelLayerGDN0) {
   ASSERT_TRUE(check_close("out", out, ref, rtol, 1e-5));
 }
 
+TEST(Model, Qwen35ModelLayerGDN0ConvState) {
+  std::string content;
+  ASSERT_EQ(0, mycommon::file_read("./test_gdn_conv_state_0.pt", content));
+  auto data = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end())).toGenericDict();
+  auto conv_input = data.at("input").toTensor();
+  auto conv_ref = data.at("ref").toTensor();
+  auto weight = data.at("weight").toTensor();
+  const auto kernel_size = weight.size(2);
+  ASSERT_GT(conv_input.size(2), kernel_size);
+
+  torch::NoGradGuard no_grad;
+  Qwen35GatedDeltaNet gdn(
+    data.at("hidden_size").toInt(),
+    data.at("num_k_heads").toInt(),
+    data.at("num_v_heads").toInt(),
+    data.at("head_k_dim").toInt(),
+    data.at("head_v_dim").toInt(),
+    kernel_size,
+    data.at("eps").toDouble(),
+    conv_input.options()
+    );
+  gdn.named_parameters()["conv1d.weight"].copy_(weight);
+
+  // 每个切分点先 Prefill，再逐 token Decode，检查卷积输出及每步的输入窗口。
+  auto padded = torch::constant_pad_nd(conv_input, {kernel_size - 1, 0});
+  for (int64_t prefix = 1; prefix < conv_input.size(2); ++prefix) {
+    SCOPED_TRACE(prefix);
+    torch::Tensor conv_state;
+    auto output = torch::empty_like(conv_ref);
+    for (int64_t start = 0; start < conv_input.size(2); ) {
+      const auto end = start == 0 ? prefix : start + 1;
+      SCOPED_TRACE(start);
+      auto step = gdn.causal_conv1d(conv_input.slice(2, start, end), &conv_state);
+      output.slice(2, start, end).copy_(step);
+      ASSERT_TRUE(torch::equal(conv_state, padded.narrow(2, end - 1, kernel_size)));
+      start = end;
+    }
+    ASSERT_TRUE(check_close("conv_output", output, conv_ref, 1e-5, 1e-5));
+  }
+}
+
 TEST(Model, Qwen35ModelLayerAttn3) {
   std::string content;
   ASSERT_EQ(0, mycommon::file_read("./test_self_attn_3.pt", content));
@@ -395,6 +436,8 @@ TEST(Model, Qwen35Runner) {
     npu_initialized = true;
   }
   device = torch::Device(device_name);
+#elif USE_SAIL
+  device = torch::Device(torch::kCUDA, 0);
 #endif
   LOG(INFO) << "Qwen35Runner device[" << device << "]";
   auto model = InitModel(data.at("model_dir").toStringRef(), device);

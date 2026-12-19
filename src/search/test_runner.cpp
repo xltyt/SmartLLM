@@ -14,7 +14,7 @@
 #include <torch/script.h>
 #include <glog/logging.h>
 #include <nlohmann/json.hpp>
-#if USE_GPU
+#if USE_GPU || USE_SAIL
 #include <torch/cuda.h>
 #endif
 #if USE_NPU
@@ -76,7 +76,7 @@ float binary_ulp(float x) {
 }  // namespace
 
 inline void sync_device() {
-#if USE_GPU
+#if USE_GPU || USE_SAIL
   torch::cuda::synchronize();
 #elif USE_NPU
   torch::npu::synchronize();
@@ -103,7 +103,7 @@ class RunnerTest : public ::testing::Test {
     LOG(INFO) << "Init NPU...";
     device = prepare_test_npu();
     LOG(INFO) << "Init NPU Finished";
-#elif USE_GPU
+#elif USE_GPU || USE_SAIL
     device = torch::Device(torch::kCUDA);
 #else
     device = torch::Device(torch::kCPU);
