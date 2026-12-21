@@ -419,6 +419,7 @@ $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_
 # Model interface and generic decode context cross component boundaries.
 $(OBJS_DIR)/model/model.o $(OBJS_DIR)/model/qwen3/qwen3.o $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/engine.o $(OBJS_DIR)/kv_cache.o $(OBJS_DIR)/model/qwen3/test_qwen3.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o $(OBJS_DIR)/test_kv_cache.o: model/model.h
 $(OBJS_DIR)/model/model.o: model/qwen3/qwen3.h model/qwen3_5/qwen3_5.h
+$(OBJS_DIR)/runner.o: model/qwen3_5/qwen3_5.h
 
 # Rebuild graph users when its class layout changes.
 $(OBJS_DIR)/graph.o $(OBJS_DIR)/runner.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_graph.o: graph.h

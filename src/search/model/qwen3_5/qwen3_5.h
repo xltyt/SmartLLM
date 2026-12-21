@@ -44,13 +44,15 @@ public:
   // mixed_qkv: [batch_size, conv_dim, seq_len]
   // conv_state: [batch_size, conv_dim, 4]
   // kernel_size: 4
-  torch::Tensor causal_conv1d(const torch::Tensor& mixed_qkv, torch::Tensor* conv_state = nullptr);
+  torch::Tensor causal_conv1d(const torch::Tensor& mixed_qkv, torch::Tensor* conv_state = nullptr,
+                             const std::optional<torch::Tensor>& padding_mask = std::nullopt);
   // 增量推理时由调用方为每层保存两种状态。首次传入未定义的 Tensor，后续原地更新。
   // recurrent_state: FP32 [batch_size, num_v_heads, head_k_dim, head_v_dim]，27B 为 [B, 48, 128, 128]。
   torch::Tensor forward(
     const torch::Tensor& hidden_states,
     torch::Tensor* conv_state = nullptr,
-    torch::Tensor* recurrent_state = nullptr
+    torch::Tensor* recurrent_state = nullptr,
+    const std::optional<torch::Tensor>& padding_mask = std::nullopt
     );
 
 private:
@@ -87,7 +89,8 @@ public:
     const torch::Tensor& hidden_states,
     const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
     const std::optional<torch::Tensor>& attention_mask,
-    int start_pos = 0
+    int start_pos = 0,
+    const DecodeContext* decode_context = nullptr
     );
 
 private:
@@ -146,7 +149,8 @@ public:
     const std::optional<torch::Tensor>& attention_mask,
     int start_pos = 0,
     torch::Tensor* conv_state = nullptr,
-    torch::Tensor* recurrent_state = nullptr
+    torch::Tensor* recurrent_state = nullptr,
+    const DecodeContext* decode_context = nullptr
     );
 
   std::shared_ptr<Qwen35RMSNorm> input_layernorm{nullptr};
@@ -216,15 +220,23 @@ public:
     const std::vector<int64_t>& input_ids,
     int start_pos = 0
     );
-  // 构造时传入 KVCache 即启用单序列增量推理。start_pos 为 0 开始新请求，
+  // 构造时传入 KVCache 即启用增量推理。start_pos 为 0 开始新请求，
   // 后续仅传入新增 token，由调用方按已处理的 token 数维护 start_pos。
   torch::Tensor forward(
     const std::vector<int64_t>& input_ids,
     int start_pos = 0
     );
+  torch::Tensor forward(std::initializer_list<int64_t> ids, int start_pos = 0) {
+    return forward(std::vector<int64_t>(ids), start_pos);
+  }
+  torch::Tensor forward(const std::vector<std::vector<int64_t>>& input_ids, int start_pos = 0, int64_t first_slot = 0);
+  torch::Tensor forward_static_decode(const torch::Tensor& input_ids, const DecodeContext& context);
 
 private:
   friend class Qwen35ForCausalLM;
+  torch::Tensor forward_hidden(torch::Tensor hidden_states, const torch::Tensor& position_ids,
+                               int start_pos, const std::optional<torch::Tensor>& padding_mask,
+                               const DecodeContext* decode_context, int64_t first_slot = 0);
   bool _use_cache = false;
   // 两组状态按 GDN 层的出现顺序使用相同的下标。
   std::vector<torch::Tensor> _conv_states;
@@ -271,7 +283,11 @@ public:
     const std::vector<std::vector<int64_t>>& input_ids,
     int logits_to_keep = 1,
     int start_pos = 0
-    ) override;
+    ) override {
+    return forward(input_ids, logits_to_keep, start_pos, 0);
+  }
+  torch::Tensor forward(const std::vector<std::vector<int64_t>>& input_ids,
+                        int logits_to_keep, int start_pos, int64_t first_slot);
   torch::Tensor forward_static_decode(const torch::Tensor&, const DecodeContext&) override;
   torch::Device device() const override { return lm_head->weight.device(); }
   void tie_weights() override;

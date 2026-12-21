@@ -1,4 +1,5 @@
 #include "runner.h"
+#include "model/qwen3_5/qwen3_5.h"
 #include "utils/model_utils.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -70,7 +71,6 @@ void Runner::initialize(
   ) {
   TORCH_CHECK(max_batch_size > 0, "Runner max batch size must be positive");
 #if USE_GPU
-  TORCH_CHECK(max_batch_size == 1, "Batched static decode currently supports CPU and NPU only");
   _eager_decode = true;
 #endif
   _return_token_ids = return_token_ids;
@@ -83,10 +83,13 @@ void Runner::initialize(
   TORCH_CHECK(config_file.is_open(), "Cannot open model config: ", model_path, "/config.json");
   auto config = nlohmann::json::parse(config_file);
   const bool qwen35 = config.at("model_type") == "qwen3_5";
+#if USE_GPU
+  TORCH_CHECK(qwen35 || max_batch_size == 1, "Qwen3 batched static decode supports CPU and NPU only");
+#endif
   const auto& text = qwen35 ? config.at("text_config") : config;
   int kv_layers = text.at("num_hidden_layers").get<int>();
   if (qwen35) {
-    TORCH_CHECK(!decode_graph && max_batch_size == 1, "Qwen3.5 requires decode_graph=false and max_batch_size=1");
+    TORCH_CHECK(!decode_graph, "Qwen3.5 requires decode_graph=false");
     const auto& types = text.at("layer_types");
     TORCH_CHECK(types.is_array() && kv_layers > 0 && types.size() == static_cast<size_t>(kv_layers), "Invalid Qwen3.5 layer_types");
     // GDN 的两种状态由 Model 管理，只有 full_attention 使用 KVCache。
@@ -136,11 +139,9 @@ void Runner::initialize(
   _model->to(device);
   _model->to(dtype);
   _model->prepare_fused_weights();
-  if (!_eager_decode) {
-    auto input_options = torch::TensorOptions().dtype(torch::kInt64).device(device);
-    _decode_token = torch::zeros({1, 1}, input_options);
-    _decode_position = torch::zeros({1}, input_options);
-  }
+  auto input_options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+  _decode_token = torch::zeros({1, 1}, input_options);
+  _decode_position = torch::zeros({1}, input_options);
   if (decode_graph) {
     _decode_graphs.resize(_max_batch_size);
     for (int batch_size = 1; batch_size <= _max_batch_size; ++batch_size) {
@@ -452,7 +453,9 @@ torch::Tensor Runner::prefill_slots(
   _kv_cache->reset_slots(first_slot, input_ids.size());
   _kv_cache->set_batch_range(first_slot, input_ids.size());
   try {
-    auto logits = _model->forward(input_ids, 1, 0);
+    // 仅 Qwen3.5 补位时需要为 GDN 指定非零起始槽位。
+    auto* qwen35 = first_slot == 0 ? nullptr : dynamic_cast<Qwen35ForCausalLM*>(_model.get());
+    auto logits = qwen35 ? qwen35->forward(input_ids, 1, 0, first_slot) : _model->forward(input_ids, 1, 0);
     _kv_cache->set_batch_size(_batch_size);
     return select_output(logits);
   }

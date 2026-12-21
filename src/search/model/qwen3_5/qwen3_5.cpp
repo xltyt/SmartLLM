@@ -70,7 +70,8 @@ Qwen35GatedDeltaNet::Qwen35GatedDeltaNet(
 
 torch::Tensor Qwen35GatedDeltaNet::causal_conv1d(
   const torch::Tensor& mixed_qkv,
-  torch::Tensor* conv_state
+  torch::Tensor* conv_state,
+  const std::optional<torch::Tensor>& padding_mask
   ) {
   const auto seq_len = mixed_qkv.size(2);
   const auto kernel_size = conv1d->weight.size(2);
@@ -78,7 +79,15 @@ torch::Tensor Qwen35GatedDeltaNet::causal_conv1d(
     // 拼接历史输入，更新窗口，只保留新增位置的卷积输出。首次 Prefill 的预分配窗口全为零。
     // conv_state [batch_size, conv_dim, kernel_size] 与 mixed_qkv [batch_size, conv_dim, seq_len] 沿时间轴拼接。
     auto input = torch::cat({*conv_state, mixed_qkv}, 2);
-    conv_state->copy_(input.slice(2, -kernel_size));
+    if (padding_mask) {
+      // 拼接后的每行从有效长度 L 开始取 K 个位置，跳过右侧 padding。
+      auto lengths = padding_mask->sum(1, true, torch::kInt64);
+      auto indices = lengths + torch::arange(kernel_size, lengths.options());
+      conv_state->copy_(input.gather(2, indices.unsqueeze(1).expand_as(*conv_state)));
+    }
+    else {
+      conv_state->copy_(input.slice(2, -kernel_size));
+    }
     // 无填充，out 为 [batch_size, conv_dim, seq_len + 1]。27B 单 token 解码时为 [batch_size, 10240, 2]。
     auto out = torch::nn::functional::conv1d(
       // [batch_size, conv_dim, kernel_size + seq_len]，27B 单 token 解码时为 [batch_size, 10240, 5]
@@ -104,7 +113,8 @@ torch::Tensor Qwen35GatedDeltaNet::causal_conv1d(
 torch::Tensor Qwen35GatedDeltaNet::forward(
   const torch::Tensor& hidden_states,
   torch::Tensor* conv_state,
-  torch::Tensor* recurrent_state
+  torch::Tensor* recurrent_state,
+  const std::optional<torch::Tensor>& padding_mask
   ) {
   const auto batch_size = hidden_states.size(0);
   const auto seq_len = hidden_states.size(1);
@@ -128,7 +138,7 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
 
   // Conv State
   // causal_conv1d 输入和输出均为 [batch_size, conv_dim, seq_len]，转置后为 [batch_size, seq_len, conv_dim]。
-  mixed_qkv = causal_conv1d(mixed_qkv, conv_state).transpose(1, 2);
+  mixed_qkv = causal_conv1d(mixed_qkv, conv_state, padding_mask).transpose(1, 2);
 
   //
   auto qkv = mixed_qkv.split_with_sizes({_key_dim, _key_dim, _value_dim}, -1);
@@ -137,6 +147,12 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   auto value = qkv[2].reshape({batch_size, seq_len, -1, _head_v_dim});
   auto beta = b.sigmoid();
   auto g = -A_log.to(torch::kFloat32).exp() * torch::softplus(a.to(torch::kFloat32) + dt_bias);
+  if (padding_mask) {
+    // padding 不衰减历史，也不写入新值：exp(g) = 1，beta = 0。
+    auto padding = padding_mask->eq(0).unsqueeze(-1);
+    g.masked_fill_(padding, 0);
+    beta.masked_fill_(padding, 0);
+  }
   if (_num_key_value_groups > 1) {
     query = query.repeat_interleave(_num_key_value_groups, 2);
     key = key.repeat_interleave(_num_key_value_groups, 2);
@@ -249,7 +265,8 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
   const torch::Tensor& hidden_states,
   const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
   const std::optional<torch::Tensor>& attention_mask,
-  int start_pos /*= 0*/
+  int start_pos /*= 0*/,
+  const DecodeContext* decode_context
   ) {
   const auto batch_size = hidden_states.size(0);
   const auto seq_len = hidden_states.size(1);
@@ -265,7 +282,10 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
     );
 
   // 缓存旋转后的 K 和原始 V，GQA 扩展留给 eager_attention_forward。
-  if (_kv_cache) {
+  if (decode_context) {
+    std::tie(key, value) = _kv_cache->update_static(_kv_cache_idx, key, value, *decode_context);
+  }
+  else if (_kv_cache) {
     std::tie(key, value) = _kv_cache->update(_kv_cache_idx, key, value, start_pos);
   }
 
@@ -356,7 +376,8 @@ torch::Tensor Qwen35DecoderLayer::forward(
   const std::optional<torch::Tensor>& attention_mask,
   int start_pos,
   torch::Tensor* conv_state,
-  torch::Tensor* recurrent_state
+  torch::Tensor* recurrent_state,
+  const DecodeContext* decode_context
   ) {
   TORCH_CHECK(linear_attn || self_attn, "Decoder forward requires a complete layer configuration");
   auto x = input_layernorm->forward(hidden_states);
@@ -367,10 +388,10 @@ torch::Tensor Qwen35DecoderLayer::forward(
     }
     TORCH_CHECK((conv_state == nullptr) == (recurrent_state == nullptr), "GDN conv_state and recurrent_state must be supplied together");
     TORCH_CHECK(!conv_state || conv_state->defined() == recurrent_state->defined(), "GDN conv_state and recurrent_state must be initialized or reset together");
-    x = linear_attn->forward(x, conv_state, recurrent_state);
+    x = linear_attn->forward(x, conv_state, recurrent_state, attention_mask);
   }
   else {
-    x = std::get<0>(self_attn->forward(x, position_embeddings, attention_mask, start_pos));
+    x = std::get<0>(self_attn->forward(x, position_embeddings, attention_mask, start_pos, decode_context));
   }
   auto residual = hidden_states + x;
   return residual + mlp->forward(post_attention_layernorm->forward(residual));
@@ -570,28 +591,83 @@ torch::Tensor Qwen35Model::forward(
   const std::vector<int64_t>& input_ids,
   int start_pos
   ) {
-  TORCH_CHECK(rotary_emb && norm, "Model forward requires a complete model configuration");
   TORCH_CHECK(!input_ids.empty(), "Input tokens must be nonempty");
-  TORCH_CHECK(start_pos == 0 || _use_cache, "Incremental inference requires a KVCache");
-  TORCH_CHECK(start_pos >= 0, "start_pos must be nonnegative");
-
   torch::NoGradGuard no_grad;
   auto [hidden_states, position_ids] = prepare(input_ids, start_pos);
+  return forward_hidden(hidden_states, position_ids, start_pos, std::nullopt, nullptr);
+}
+
+torch::Tensor Qwen35Model::forward(const std::vector<std::vector<int64_t>>& input_ids, int start_pos, int64_t first_slot) {
+  torch::NoGradGuard no_grad;
+  TORCH_CHECK(!input_ids.empty(), "Batch input must be nonempty");
+  const int64_t batch_size = input_ids.size();
+  std::vector<int64_t> lengths;
+  for (const auto& row : input_ids) {
+    TORCH_CHECK(!row.empty(), "Batch input rows must be nonempty");
+    lengths.push_back(row.size());
+  }
+  const auto seq_len = *std::max_element(lengths.begin(), lengths.end());
+  std::vector<int64_t> flat_ids(batch_size * seq_len, 0);
+  for (int64_t i = 0; i < batch_size; ++i) {
+    std::copy(input_ids[i].begin(), input_ids[i].end(), flat_ids.begin() + i * seq_len);
+  }
+  auto ids = torch::tensor(flat_ids, torch::kInt64).view({batch_size, seq_len}).to(embed_tokens->weight.device());
+  auto offsets = torch::arange(seq_len, ids.options());
+  auto positions = (offsets + start_pos).unsqueeze(0).expand({batch_size, seq_len});
+  std::optional<torch::Tensor> padding_mask;
+  if (*std::min_element(lengths.begin(), lengths.end()) != seq_len) {
+    padding_mask = offsets < torch::tensor(lengths, ids.options()).unsqueeze(1);
+  }
+  return forward_hidden(embed_tokens->forward(ids), positions, start_pos, padding_mask, nullptr, first_slot);
+}
+
+torch::Tensor Qwen35Model::forward_static_decode(const torch::Tensor& input_ids, const DecodeContext& context) {
+  torch::NoGradGuard no_grad;
+  TORCH_CHECK(_use_cache && input_ids.dim() == 2 && input_ids.size(1) == 1 && input_ids.size(0) > 0,
+              "Batch decode requires a KV cache and input IDs [B,1]");
+  const auto& positions = context.positions;
+  TORCH_CHECK(positions.dim() == 1 && (positions.numel() == input_ids.size(0) || positions.numel() == 1) &&
+              positions.scalar_type() == torch::kInt64 && positions.device() == input_ids.device(),
+              "Decode positions must be int64 [B] or [1] on the input device");
+  return forward_hidden(embed_tokens->forward(input_ids), positions.view({-1, 1}), 0, std::nullopt, &context);
+}
+
+torch::Tensor Qwen35Model::forward_hidden(
+  torch::Tensor hidden_states,
+  const torch::Tensor& position_ids,
+  int start_pos,
+  const std::optional<torch::Tensor>& padding_mask,
+  const DecodeContext* decode_context,
+  int64_t first_slot
+  ) {
+  TORCH_CHECK(rotary_emb && norm, "Model forward requires a complete model configuration");
+  TORCH_CHECK(start_pos == 0 || _use_cache, "Incremental inference requires a KVCache");
+  TORCH_CHECK(start_pos >= 0, "start_pos must be nonnegative");
+  TORCH_CHECK(first_slot >= 0, "first_slot must be nonnegative");
   const auto batch_size = hidden_states.size(0);
-  if (_use_cache && start_pos == 0) {
+  if (_use_cache && !decode_context && start_pos == 0) {
     for (size_t i = 0; i < _conv_states.size(); ++i) {
-      _conv_states[i].narrow(0, 0, batch_size).zero_();
-      _recurrent_states[i].narrow(0, 0, batch_size).zero_();
+      _conv_states[i].narrow(0, first_slot, batch_size).zero_();
+      _recurrent_states[i].narrow(0, first_slot, batch_size).zero_();
     }
   }
 
   auto position_embeddings = this->rotary_emb->forward(hidden_states, position_ids);
-  std::optional<torch::Tensor> attention_mask = make_causal_mask(
-    input_ids.size(),
-    hidden_states.scalar_type(),
-    hidden_states.device(),
-    start_pos
-    );
+  std::optional<torch::Tensor> attention_mask;
+  if (decode_context) {
+    // 每行只读到自己的当前位置，屏蔽较短请求的 padding 和旧 KV。
+    auto slots = torch::arange(decode_context->context_len, position_ids.options());
+    auto future = slots.view({1, 1, 1, -1}) > position_ids.view({-1, 1, 1, 1});
+    attention_mask = torch::zeros(future.sizes(), hidden_states.options()).masked_fill_(future, -1e4f);
+  }
+  else {
+    attention_mask = make_causal_mask(
+      hidden_states.size(1),
+      hidden_states.scalar_type(),
+      hidden_states.device(),
+      start_pos
+      );
+  }
 
   size_t gdn_idx = 0;
   for (size_t i = 0; i < this->layers->size(); i++) {
@@ -599,19 +675,18 @@ torch::Tensor Qwen35Model::forward(
     torch::Tensor conv_state, recurrent_state;
     const bool use_gdn_cache = _use_cache && layer->linear_attn;
     if (use_gdn_cache) {
-      // 当前单序列从槽位 0 开始，narrow 返回预分配内存的视图。
-      conv_state = _conv_states[gdn_idx].narrow(0, 0, batch_size);
-      recurrent_state = _recurrent_states[gdn_idx].narrow(0, 0, batch_size);
+      conv_state = _conv_states[gdn_idx].narrow(0, first_slot, batch_size);
+      recurrent_state = _recurrent_states[gdn_idx].narrow(0, first_slot, batch_size);
       ++gdn_idx;
     }
-    // 单序列无 padding 时，只有 Self Attention 使用因果掩码。
     hidden_states = layer->forward(
       hidden_states,
       position_embeddings,
-      layer->self_attn ? attention_mask : std::nullopt,
+      layer->self_attn ? attention_mask : padding_mask,
       start_pos,
       use_gdn_cache ? &conv_state : nullptr,
-      use_gdn_cache ? &recurrent_state : nullptr
+      use_gdn_cache ? &recurrent_state : nullptr,
+      decode_context
       );
   }
   hidden_states = this->norm->forward(hidden_states);
@@ -692,15 +767,30 @@ torch::Tensor Qwen35ForCausalLM::forward(
 torch::Tensor Qwen35ForCausalLM::forward(
   const std::vector<std::vector<int64_t>>& input_ids,
   int logits_to_keep,
-  int start_pos
+  int start_pos,
+  int64_t first_slot
   ) {
-  // Engine 的 prefill_slots 即使只有一个请求也传入二维列表。
-  TORCH_CHECK(input_ids.size() == 1, "Qwen3.5 supports single-sequence inference only");
-  return forward(input_ids.front(), logits_to_keep, start_pos);
+  if (input_ids.size() == 1 && first_slot == 0) {
+    return forward(input_ids.front(), logits_to_keep, start_pos);
+  }
+  torch::NoGradGuard no_grad;
+  auto hidden_states = model->forward(input_ids, start_pos, first_slot);
+  if (logits_to_keep > 0 && logits_to_keep < hidden_states.size(1)) {
+    // 取每行最后的有效 token，不能直接取右侧 padding。
+    auto selected = torch::zeros({hidden_states.size(0), logits_to_keep, hidden_states.size(2)}, hidden_states.options());
+    for (int64_t i = 0; i < hidden_states.size(0); ++i) {
+      const int64_t length = input_ids[i].size();
+      const auto keep = std::min<int64_t>(length, logits_to_keep);
+      selected[i].narrow(0, 0, keep).copy_(hidden_states[i].slice(0, length - keep, length));
+    }
+    hidden_states = selected;
+  }
+  return lm_head(hidden_states);
 }
 
-torch::Tensor Qwen35ForCausalLM::forward_static_decode(const torch::Tensor&, const DecodeContext&) {
-  TORCH_CHECK(false, "Qwen3.5 requires eager decode");
+torch::Tensor Qwen35ForCausalLM::forward_static_decode(const torch::Tensor& input_ids, const DecodeContext& context) {
+  torch::NoGradGuard no_grad;
+  return lm_head(model->forward_static_decode(input_ids, context));
 }
 
 void Qwen35ForCausalLM::tie_weights() {

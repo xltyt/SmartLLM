@@ -72,3 +72,4 @@
 | 2026-12-19 | qwen3.8: gdn增加recurrent state |
 | 2026-12-21 | qwen3.8: gdn增量支持layer/model/lm |
 | 2026-12-21 | qwen3.8: 增加runner(无graph/batch) |
+| 2026-12-22 | qwen3.8: 支持batch |
