@@ -1,13 +1,12 @@
 #ifndef _QWEN3_5_H__
 #define _QWEN3_5_H__
 
-#include <torch/torch.h>
+#include "model/model.h"
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
-
-class KVCache;
 
 class Qwen35RMSNorm : public torch::nn::Module {
 public:
@@ -218,15 +217,15 @@ public:
     int start_pos = 0
     );
   // 构造时传入 KVCache 即启用单序列增量推理。start_pos 为 0 开始新请求，
-  // 后续仅传入新增 token，start_pos 必须等于已处理的 token 数。
+  // 后续仅传入新增 token，由调用方按已处理的 token 数维护 start_pos。
   torch::Tensor forward(
     const std::vector<int64_t>& input_ids,
     int start_pos = 0
     );
 
 private:
+  friend class Qwen35ForCausalLM;
   bool _use_cache = false;
-  int64_t _cached_len = 0;
   // 两组状态按 GDN 层的出现顺序使用相同的下标。
   std::vector<torch::Tensor> _conv_states;
   std::vector<torch::Tensor> _recurrent_states;
@@ -236,7 +235,7 @@ private:
   std::shared_ptr<Qwen35RotaryEmbedding> rotary_emb{nullptr};
 };
 
-class Qwen35ForCausalLM : public torch::nn::Module {
+class Qwen35ForCausalLM : public LanguageModel {
 public:
   Qwen35ForCausalLM(
     int vocab_size,
@@ -264,7 +263,19 @@ public:
     const std::vector<int64_t>& input_ids,
     int logits_to_keep = 1,
     int start_pos = 0
-    );
+    ) override;
+  torch::Tensor forward(std::initializer_list<int64_t> ids, int logits_to_keep = 1, int start_pos = 0) {
+    return forward(std::vector<int64_t>(ids), logits_to_keep, start_pos);
+  }
+  torch::Tensor forward(
+    const std::vector<std::vector<int64_t>>& input_ids,
+    int logits_to_keep = 1,
+    int start_pos = 0
+    ) override;
+  torch::Tensor forward_static_decode(const torch::Tensor&, const DecodeContext&) override;
+  torch::Device device() const override { return lm_head->weight.device(); }
+  void tie_weights() override;
+  void prepare_fused_weights() override {}
 
   std::shared_ptr<Qwen35Model> model{nullptr};
   torch::nn::Linear lm_head{nullptr};

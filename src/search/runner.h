@@ -105,6 +105,7 @@ private:
   torch::Tensor select_output(torch::Tensor logits) const;
   bool _return_token_ids = false;
   bool _return_output = true;
+  bool _eager_decode = false;
   int64_t _vocab_size;
   int _max_seq_len;
   int _max_batch_size;

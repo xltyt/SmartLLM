@@ -37,6 +37,8 @@ std::unique_ptr<LanguageModel> create_model(
   KVCache* kv_cache,
   torch::TensorOptions options,
   c10::intrusive_ptr<c10d::Backend> tp,
-  WeightFilter& weight_filter);
+  WeightFilter& weight_filter,
+  int max_batch_size = 1
+  );
 
 #endif

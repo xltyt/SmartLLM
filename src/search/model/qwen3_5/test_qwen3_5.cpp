@@ -467,8 +467,6 @@ TEST_F(Qwen35CacheTest, ModelPositions) {
   ASSERT_THROW(full.model->forward({1}, 1), c10::Error);
   ASSERT_THROW(cached.model->forward({1}, -1), c10::Error);
   cached.model->forward({1, 2});
-  ASSERT_THROW(cached.model->forward({3}, 1), c10::Error);
-  ASSERT_THROW(cached.model->forward({3}, 3), c10::Error);
   auto out = cached.model->forward({3}, 2);
   ASSERT_TRUE(check_close("continued", out, full.model->forward({1, 2, 3}).narrow(1, 2, 1), 1e-5, 1e-5));
 }
@@ -620,6 +618,22 @@ TEST(Model, Qwen35LmCache) {
   }
 }
 
+static torch::Device runner_device() {
+  torch::Device device(torch::kCPU);
+#if USE_NPU
+  const char* name = std::getenv("NPU_TEST_DEVICE");
+  const std::string device_name = name ? name : "npu:0";
+  if (!npu_initialized) {
+    torch_npu::init_npu(device_name);
+    npu_initialized = true;
+  }
+  device = torch::Device(device_name);
+#elif USE_SAIL
+  device = torch::Device(torch::kCUDA, 0);
+#endif
+  return device;
+}
+
 TEST(Model, Qwen35Runner) {
   std::string content;
   ASSERT_EQ(0, mycommon::file_read("./test_runner.pt", content));
@@ -633,39 +647,84 @@ TEST(Model, Qwen35Runner) {
   std::vector<int64_t> ref_output_ids(ref_output.data_ptr<int64_t>(), ref_output.data_ptr<int64_t>() + ref_output.numel());
 
   torch::NoGradGuard no_grad;
-  torch::Device device(torch::kCPU);
-#if USE_NPU
-  const char* name = std::getenv("NPU_TEST_DEVICE");
-  const std::string device_name = name ? name : "npu:0";
-  if (!npu_initialized) {
-    torch_npu::init_npu(device_name);
-    npu_initialized = true;
-  }
-  device = torch::Device(device_name);
-#elif USE_SAIL
-  device = torch::Device(torch::kCUDA, 0);
-#endif
+  const auto device = runner_device();
   LOG(INFO) << "Qwen35Runner device[" << device << "]";
   auto model = InitModel(data.at("model_dir").toStringRef(), device);
   QwenToken token(data.at("model_dir").toStringRef());
-  uint64_t time_start = mycommon::getMilliTime();
+  uint64_t time_used = 0;
   for (int64_t step = 0; step < max_new_tokens; ++step) {
+    const auto begin = mycommon::getMicroTime();
     auto logits = model->forward(current_tokens, /*logits_to_keep=*/1);
-    ASSERT_EQ(logits.device(), device);
     // 贪心生成下一个 token。
-    auto next_token_tensor = torch::argmax(logits.squeeze(0).squeeze(0), /*dim=*/-1);
-    int64_t next_token = next_token_tensor.item<int64_t>();
+    const int64_t next_token = logits.argmax(-1).item<int64_t>();
+    time_used += mycommon::getMicroTime() - begin;
+    ASSERT_EQ(logits.device(), device);
     current_tokens.push_back(next_token);
     LOG(INFO) << "Step[" << step << "] Token[" << next_token << "]";
     if (token.is_eos(next_token)) {
       break;
     }
   }
-  uint64_t time_used = mycommon::getMilliTime() - time_start;
-  LOG(INFO) << "Time[" << time_used << "] Input[" << ids.numel() << "] Output[" << current_tokens.size() << "]";
+  LOG(INFO) << "Qwen35Runner time_us[" << time_used << "] input[" << ids.numel()
+            << "] generated[" << current_tokens.size() - ids.numel() << "]";
   std::vector<size_t> run_ids(current_tokens.begin(), current_tokens.end());
   LOG(INFO) << token.decode(run_ids);
-  //ASSERT_EQ(current_tokens, ref_output_ids);
+  ASSERT_EQ(current_tokens, ref_output_ids);
+}
+
+TEST(Model, Qwen35RunnerCache) {
+  std::string content;
+  ASSERT_EQ(0, mycommon::file_read("./test_runner.pt", content));
+  auto data = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end())).toGenericDict();
+  const std::string dir = data.at("model_dir").toStringRef();
+  auto ids = data.at("ids").toTensor().contiguous();
+  auto expected = data.at("output").toTensor().contiguous();
+  const std::vector<int64_t> ref_output_ids(expected.data_ptr<int64_t>(), expected.data_ptr<int64_t>() + expected.numel());
+  auto ref = data.at("logits").toTensor().to(torch::kFloat32);
+  const int max_new_tokens = data.at("max_length").toInt();
+  ASSERT_GT(ids.numel(), 0);
+  ASSERT_GT(max_new_tokens, 0);
+  ASSERT_EQ(expected.numel(), ids.numel() + ref.size(1));
+  std::vector<int64_t> prompt(ids.data_ptr<int64_t>(), ids.data_ptr<int64_t>() + ids.numel());
+  std::vector<int64_t> output = prompt;
+
+  torch::NoGradGuard no_grad;
+  const auto device = runner_device();
+  auto config = nlohmann::json::parse(std::ifstream(dir + "/config.json")).at("text_config");
+  const auto types = config.at("layer_types").get<std::vector<std::string>>();
+  KVCache cache(std::count(types.begin(), types.end(), "full_attention"), 1,
+                config.at("num_key_value_heads").get<int>(), config.at("head_dim").get<int>(),
+                ids.numel() + max_new_tokens - 1, torch::kBFloat16, device);
+  auto model = InitModel(dir, device, &cache);
+  QwenToken token(dir);
+  uint64_t time_used = 0;
+  int start_pos = 0;
+  auto input = prompt;
+  for (int step = 0; step < max_new_tokens; ++step) {
+    SCOPED_TRACE(step);
+    ASSERT_LT(step, ref.size(1));
+    // Prefill 消费完整提示词，之后只传上一步实际选出的 token。
+    const auto begin = mycommon::getMicroTime();
+    auto logits = model->forward(input, /*logits_to_keep=*/1, start_pos);
+    const int64_t next = logits.argmax(-1).item<int64_t>();
+    time_used += mycommon::getMicroTime() - begin;
+    ASSERT_EQ(logits.device(), device);
+    ASSERT_TRUE(check_close("runner_logits", logits.cpu().to(torch::kFloat32), ref.narrow(1, step, 1), 1e-4, 1e-4));
+    ASSERT_EQ(next, ref_output_ids[output.size()]);
+    output.push_back(next);
+    if (token.is_eos(next)) {
+      break;
+    }
+    start_pos += input.size();
+    input = {next};
+  }
+  ASSERT_EQ(output, ref_output_ids);
+  LOG(INFO) << "Qwen35RunnerCache time_us[" << time_used << "] input[" << prompt.size()
+            << "] generated[" << output.size() - prompt.size() << "]";
+
+  // 同一实例从位置 0 重新开始，首包结果不能受上个请求影响。
+  auto restarted = model->forward(prompt, 1, 0);
+  ASSERT_TRUE(check_close("restart_logits", restarted.cpu().to(torch::kFloat32), ref.narrow(1, 0, 1), 1e-4, 1e-4));
 }
 
 int main(int argc, char *argv[]) {

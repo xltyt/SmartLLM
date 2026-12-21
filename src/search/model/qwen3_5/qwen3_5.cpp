@@ -573,19 +573,15 @@ torch::Tensor Qwen35Model::forward(
   TORCH_CHECK(rotary_emb && norm, "Model forward requires a complete model configuration");
   TORCH_CHECK(!input_ids.empty(), "Input tokens must be nonempty");
   TORCH_CHECK(start_pos == 0 || _use_cache, "Incremental inference requires a KVCache");
-  TORCH_CHECK(start_pos == 0 || start_pos == _cached_len, "Expected start_pos 0 or ", _cached_len, ", got ", start_pos);
+  TORCH_CHECK(start_pos >= 0, "start_pos must be nonnegative");
 
   torch::NoGradGuard no_grad;
   auto [hidden_states, position_ids] = prepare(input_ids, start_pos);
   const auto batch_size = hidden_states.size(0);
-  if (_use_cache) {
-    // 状态更新期间若发生异常，只能从头开始。
-    _cached_len = 0;
-    if (start_pos == 0) {
-      for (size_t i = 0; i < _conv_states.size(); ++i) {
-        _conv_states[i].narrow(0, 0, batch_size).zero_();
-        _recurrent_states[i].narrow(0, 0, batch_size).zero_();
-      }
+  if (_use_cache && start_pos == 0) {
+    for (size_t i = 0; i < _conv_states.size(); ++i) {
+      _conv_states[i].narrow(0, 0, batch_size).zero_();
+      _recurrent_states[i].narrow(0, 0, batch_size).zero_();
     }
   }
 
@@ -619,9 +615,6 @@ torch::Tensor Qwen35Model::forward(
       );
   }
   hidden_states = this->norm->forward(hidden_states);
-  if (_use_cache) {
-    _cached_len = start_pos + hidden_states.size(1);
-  }
   return hidden_states;
 }
 
@@ -694,6 +687,24 @@ torch::Tensor Qwen35ForCausalLM::forward(
     target_states = hidden_states;
   }
   return this->lm_head(target_states);
+}
+
+torch::Tensor Qwen35ForCausalLM::forward(
+  const std::vector<std::vector<int64_t>>& input_ids,
+  int logits_to_keep,
+  int start_pos
+  ) {
+  // Engine 的 prefill_slots 即使只有一个请求也传入二维列表。
+  TORCH_CHECK(input_ids.size() == 1, "Qwen3.5 supports single-sequence inference only");
+  return forward(input_ids.front(), logits_to_keep, start_pos);
+}
+
+torch::Tensor Qwen35ForCausalLM::forward_static_decode(const torch::Tensor&, const DecodeContext&) {
+  TORCH_CHECK(false, "Qwen3.5 requires eager decode");
+}
+
+void Qwen35ForCausalLM::tie_weights() {
+  lm_head->weight.copy_(model->embed_tokens->weight);
 }
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

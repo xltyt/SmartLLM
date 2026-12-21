@@ -15,6 +15,7 @@ from transformers.models.qwen3_5 import modeling_qwen3_5
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--npu", action="store_true", help="Run on NPU_TEST_DEVICE (default: npu:0)")
+parser.add_argument("--max-new-tokens", type=int, default=200)
 args = parser.parse_args()
 
 device = torch.device("cpu")
@@ -39,14 +40,17 @@ prompt_text = tok.apply_chat_template(
 )
 ids = tok(prompt_text, return_tensors="pt").input_ids.to(device)
 
-max_new_tokens = 200
+max_new_tokens = args.max_new_tokens
 time_start = time.time()
 # 与 C++ 一致，每步使用递归 GDN 重新计算完整序列。
 with torch.inference_mode(), patch.object(
   modeling_qwen3_5, "torch_chunk_gated_delta_rule", modeling_qwen3_5.torch_recurrent_gated_delta_rule
 ):
-  generate_ids = model.generate(ids, max_new_tokens=max_new_tokens, do_sample=False, use_cache=False, logits_to_keep=1)
-generate_ids = generate_ids.cpu()
+  result = model.generate(
+    ids, max_new_tokens=max_new_tokens, do_sample=False, use_cache=False, logits_to_keep=1,
+    return_dict_in_generate=True, output_logits=True,
+  )
+generate_ids = result.sequences.cpu()
 print(f"Time[{time.time() - time_start}]")
 print(tok.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0])
 
@@ -54,6 +58,7 @@ torch.save({
   "model_dir": name,
   "ids": ids.cpu(),
   "output": generate_ids,
+  "logits": torch.stack(result.logits, dim=1).cpu(),  # [1, generated_tokens, vocab_size]
   "max_length": max_new_tokens,
   }, "test_runner.pt")
 

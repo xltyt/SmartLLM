@@ -1,6 +1,7 @@
 #include "runner.h"
 #include "utils/model_utils.h"
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <fstream>
 #include <set>
 #if USE_NPU
@@ -70,6 +71,7 @@ void Runner::initialize(
   TORCH_CHECK(max_batch_size > 0, "Runner max batch size must be positive");
 #if USE_GPU
   TORCH_CHECK(max_batch_size == 1, "Batched static decode currently supports CPU and NPU only");
+  _eager_decode = true;
 #endif
   _return_token_ids = return_token_ids;
   _return_output = !return_token_ids || !tp || tp->getRank() == 0;
@@ -80,17 +82,29 @@ void Runner::initialize(
   std::ifstream config_file(model_path + "/config.json");
   TORCH_CHECK(config_file.is_open(), "Cannot open model config: ", model_path, "/config.json");
   auto config = nlohmann::json::parse(config_file);
+  const bool qwen35 = config.at("model_type") == "qwen3_5";
+  const auto& text = qwen35 ? config.at("text_config") : config;
+  int kv_layers = text.at("num_hidden_layers").get<int>();
+  if (qwen35) {
+    TORCH_CHECK(!decode_graph && max_batch_size == 1, "Qwen3.5 requires decode_graph=false and max_batch_size=1");
+    const auto& types = text.at("layer_types");
+    TORCH_CHECK(types.is_array() && kv_layers > 0 && types.size() == static_cast<size_t>(kv_layers), "Invalid Qwen3.5 layer_types");
+    // GDN 的两种状态由 Model 管理，只有 full_attention 使用 KVCache。
+    kv_layers = std::count(types.begin(), types.end(), "full_attention");
+    TORCH_CHECK(kv_layers > 0, "Qwen3.5 requires a full_attention layer");
+    _eager_decode = true;
+  }
   const int tp_size = tp ? tp->getSize() : 1;
-  const int kv_heads = config["num_key_value_heads"];
+  const int kv_heads = text.at("num_key_value_heads");
   TORCH_CHECK(tp_size > 0 && kv_heads > 0 && kv_heads % tp_size == 0, "KV heads must be divisible by TP size");
   
   _max_seq_len = max_seq_len;
-  _vocab_size = config["vocab_size"].get<int64_t>();
+  _vocab_size = text.at("vocab_size").get<int64_t>();
   _kv_cache = std::make_unique<KVCache>(
-    config["num_hidden_layers"],
+    kv_layers,
     max_batch_size,
     kv_heads / tp_size,
-    config["head_dim"],
+    text.at("head_dim"),
     max_seq_len,
     dtype,
     device
@@ -99,7 +113,7 @@ void Runner::initialize(
   _kv_cache->set_batch_size(_batch_size);
   auto options = torch::TensorOptions().dtype(dtype).device(device);
   WeightFilter weight_filter;
-  _model = create_model(config, _kv_cache.get(), options, tp, weight_filter);
+  _model = create_model(config, _kv_cache.get(), options, tp, weight_filter, max_batch_size);
   const WeightTarget target{*_model, weight_filter};
   if (load_weights) {
     load_weights(target);
@@ -109,7 +123,7 @@ void Runner::initialize(
   }
   {
     torch::NoGradGuard no_grad;
-    if (config["tie_word_embeddings"]) {
+    if (text.value("tie_word_embeddings", config.value("tie_word_embeddings", false))) {
       _model->tie_weights();
     }
     for (auto& param : _model->parameters()) {
@@ -122,9 +136,11 @@ void Runner::initialize(
   _model->to(device);
   _model->to(dtype);
   _model->prepare_fused_weights();
-  auto input_options = torch::TensorOptions().dtype(torch::kInt64).device(device);
-  _decode_token = torch::zeros({1, 1}, input_options);
-  _decode_position = torch::zeros({1}, input_options);
+  if (!_eager_decode) {
+    auto input_options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+    _decode_token = torch::zeros({1, 1}, input_options);
+    _decode_position = torch::zeros({1}, input_options);
+  }
   if (decode_graph) {
     _decode_graphs.resize(_max_batch_size);
     for (int batch_size = 1; batch_size <= _max_batch_size; ++batch_size) {
@@ -353,14 +369,13 @@ torch::Tensor Runner::decode(int64_t token_id, int64_t position) {
   if (graph_enabled()) {
     return _decode_graphs[0]->forward(token_id, position);
   }
-#if USE_GPU
-  return select_output(_model->forward(std::vector<int64_t>{token_id}, 1, position));
-#else
+  if (_eager_decode) {
+    return select_output(_model->forward(std::vector<int64_t>{token_id}, 1, position));
+  }
   _decode_token.fill_(token_id);
   _decode_position.fill_(position);
   DecodeContext context{_decode_position, _max_seq_len};
   return select_output(_model->forward_static_decode(_decode_token, context));
-#endif
 }
 
 torch::Tensor Runner::prefill(const std::vector<std::vector<int64_t>>& input_ids) {

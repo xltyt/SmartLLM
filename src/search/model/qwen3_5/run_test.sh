@@ -64,13 +64,14 @@ for MODEL_NAME in "${MODEL_NAMES[@]}"; do
       MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Lm "$@"
       MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35LmCache "$@"
       
-      #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_runner.py
-      #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Runner "$@"
+      MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_runner.py --max-new-tokens 8
+      MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Runner:Model.Qwen35RunnerCache "$@"
       
       NPU_TEST_BIN=${TEST_BIN}_npu_${CANN_VERSION:-9.0.0}
       if command -v npu-smi >/dev/null && [ -x "${NPU_TEST_BIN}" ]; then
         MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_runner.py --npu
         MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch_npu/lib/:${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${NPU_TEST_BIN}" --gtest_filter=Model.Qwen35Runner "$@"
+        MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch_npu/lib/:${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${NPU_TEST_BIN}" --gtest_filter=Model.Qwen35RunnerCache "$@"
       fi
     fi
   fi
