@@ -84,6 +84,7 @@ public:
     int kv_cache_idx = 0
     );
   std::tuple<torch::Tensor, torch::Tensor> forward(
+    // [batch_size, seq_len, hidden_size]
     const torch::Tensor& hidden_states,
     const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
     const std::optional<torch::Tensor>& attention_mask,
@@ -139,10 +140,14 @@ public:
     KVCache* kv_cache = nullptr,
     int kv_cache_idx = 0
     );
+  // Self Attention 按 start_pos 写入 KVCache。GDN 增量推理时同时传入两种状态。
   torch::Tensor forward(
     const torch::Tensor& hidden_states,
     const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
-    const std::optional<torch::Tensor>& attention_mask
+    const std::optional<torch::Tensor>& attention_mask,
+    int start_pos = 0,
+    torch::Tensor* conv_state = nullptr,
+    torch::Tensor* recurrent_state = nullptr
     );
 
   std::shared_ptr<Qwen35RMSNorm> input_layernorm{nullptr};
@@ -205,17 +210,26 @@ public:
     double partial_rotary_factor,
     const std::vector<int64_t>& mrope_section,
     torch::TensorOptions tensor_options = torch::TensorOptions(),
-    KVCache* kv_cache = nullptr
+    KVCache* kv_cache = nullptr,
+    int max_batch_size = 1
     );
   std::tuple<torch::Tensor, torch::Tensor> prepare(
     const std::vector<int64_t>& input_ids,
     int start_pos = 0
     );
+  // 构造时传入 KVCache 即启用单序列增量推理。start_pos 为 0 开始新请求，
+  // 后续仅传入新增 token，start_pos 必须等于已处理的 token 数。
   torch::Tensor forward(
-    const std::vector<int64_t>& input_ids
+    const std::vector<int64_t>& input_ids,
+    int start_pos = 0
     );
 
 private:
+  bool _use_cache = false;
+  int64_t _cached_len = 0;
+  // 两组状态按 GDN 层的出现顺序使用相同的下标。
+  std::vector<torch::Tensor> _conv_states;
+  std::vector<torch::Tensor> _recurrent_states;
   torch::nn::Embedding embed_tokens{nullptr};
   torch::nn::ModuleList layers{nullptr};
   std::shared_ptr<Qwen35RMSNorm> norm{nullptr};
@@ -241,11 +255,15 @@ public:
     double rope_theta,
     double partial_rotary_factor,
     const std::vector<int64_t>& mrope_section,
-    torch::TensorOptions tensor_options = torch::TensorOptions()
+    torch::TensorOptions tensor_options = torch::TensorOptions(),
+    KVCache* kv_cache = nullptr,
+    int max_batch_size = 1
     );
+  // start_pos 按输入 token 数推进。logits_to_keep 只裁剪本次输出，0 表示保留全部。
   torch::Tensor forward(
     const std::vector<int64_t>& input_ids,
-    int logits_to_keep = 1
+    int logits_to_keep = 1,
+    int start_pos = 0
     );
 
   std::shared_ptr<Qwen35Model> model{nullptr};

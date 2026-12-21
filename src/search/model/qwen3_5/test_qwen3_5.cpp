@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstdlib>
 #include <file_utils.h>
 #include <fstream>
@@ -422,9 +423,80 @@ TEST(Model, Qwen35AttentionMask) {
 	ASSERT_EQ(true, check_close("position_ids", position_ids, ref_position_ids, rtol, atol));
 }
 
-static std::shared_ptr<Qwen35ForCausalLM> InitModel(const std::string& dir, torch::Device device = torch::kCPU) {
+// 使用相同权重的两套小模型，独立比较无缓存全量前向和增量前向。
+class Qwen35CacheTest : public testing::Test {
+protected:
+  static constexpr int max_batch_size = 3;
+  KVCache cache{2, max_batch_size, 1, 8, 8};
+  const std::vector<std::string> types{"linear_attention", "full_attention", "linear_attention", "full_attention"};
+  const std::vector<int64_t> ids{4, 8, 1, 6, 3, 9, 2, 7};
+  Qwen35ForCausalLM full{32, 16, types, 2, 1, 8, 32, 1e-6, 1, 2, 4, 4, 4, 10000, 0.5, {1, 1, 0},
+                         torch::dtype(torch::kFloat32)};
+  Qwen35ForCausalLM cached{32, 16, types, 2, 1, 8, 32, 1e-6, 1, 2, 4, 4, 4, 10000, 0.5, {1, 1, 0},
+                           torch::dtype(torch::kFloat32), &cache, max_batch_size};
+
+  void SetUp() override {
+    torch::NoGradGuard no_grad;
+    cache.set_batch_size(1);
+    torch::manual_seed(42);
+    auto params = cached.named_parameters();
+    for (auto& param : full.named_parameters()) {
+      param.value().normal_(0, 0.15);
+      params[param.key()].copy_(param.value());
+    }
+  }
+};
+
+TEST_F(Qwen35CacheTest, Model) {
+  torch::NoGradGuard no_grad;
+  auto ref = full.model->forward(ids);
+  // 短前缀、单 token Decode、带历史的多 token 分块，第二轮从位置 0 重置。
+  for (const auto& chunks : std::vector<std::vector<int>>{{3, 1, 1, 1, 1, 1}, {1, 3, 2, 2}}) {
+    int start = 0;
+    for (int len : chunks) {
+      SCOPED_TRACE(start);
+      std::vector<int64_t> input(ids.begin() + start, ids.begin() + start + len);
+      auto out = cached.model->forward(input, start);
+      ASSERT_TRUE(check_close("cached_hidden", out, ref.narrow(1, start, len), 1e-5, 1e-5));
+      start += len;
+    }
+  }
+}
+
+TEST_F(Qwen35CacheTest, ModelPositions) {
+  ASSERT_THROW(full.model->forward({1}, 1), c10::Error);
+  ASSERT_THROW(cached.model->forward({1}, -1), c10::Error);
+  cached.model->forward({1, 2});
+  ASSERT_THROW(cached.model->forward({3}, 1), c10::Error);
+  ASSERT_THROW(cached.model->forward({3}, 3), c10::Error);
+  auto out = cached.model->forward({3}, 2);
+  ASSERT_TRUE(check_close("continued", out, full.model->forward({1, 2, 3}).narrow(1, 2, 1), 1e-5, 1e-5));
+}
+
+TEST_F(Qwen35CacheTest, CausalLM) {
+  auto ref = full.forward(ids, /*logits_to_keep=*/0);
+  ASSERT_EQ(ref.sizes().vec(), (std::vector<int64_t>{1, 8, 32}));
+  // Prefill 只返回最后一行 logits，但三个输入都应写入缓存。
+  auto logits = cached.forward({ids[0], ids[1], ids[2]});
+  ASSERT_TRUE(check_close("prefill_logits", logits, ref.narrow(1, 2, 1), 1e-5, 1e-5));
+  for (int i = 3; i < ids.size(); ++i) {
+    SCOPED_TRACE(i);
+    logits = cached.forward({ids[i]}, /*logits_to_keep=*/1, i);
+    auto expected = ref.narrow(1, i, 1);
+    ASSERT_TRUE(check_close("decode_logits", logits, expected, 1e-5, 1e-5));
+    ASSERT_TRUE(torch::equal(logits.argmax(-1), expected.argmax(-1)));
+  }
+  // 新请求复用同一模型，0 保留本次分块的全部输出，2 只保留最后两行。
+  auto next = full.forward({5, 4, 3, 2, 1}, 0);
+  ASSERT_TRUE(check_close("reset_logits", cached.forward({5, 4}, 0), next.narrow(1, 0, 2), 1e-5, 1e-5));
+  ASSERT_TRUE(check_close("last_two", cached.forward({3, 2, 1}, 2, 2), next.narrow(1, 3, 2), 1e-5, 1e-5));
+}
+
+static std::shared_ptr<Qwen35ForCausalLM> InitModel(const std::string& dir, torch::Device device = torch::kCPU,
+                                                   KVCache* kv_cache = nullptr) {
   static std::shared_ptr<Qwen35ForCausalLM> cached_model;
-  if (device.is_cpu() && cached_model) {
+  // 带缓存的实例引用调用方的 KVCache，不能保存到静态变量中。
+  if (!kv_cache && device.is_cpu() && cached_model) {
     return cached_model;
   }
   cached_model.reset();
@@ -447,11 +519,12 @@ static std::shared_ptr<Qwen35ForCausalLM> InitModel(const std::string& dir, torc
     rope.at("rope_theta").get<double>(),
     rope.at("partial_rotary_factor").get<double>(),
     rope.at("mrope_section").get<std::vector<int64_t>>(),
-    torch::dtype(torch::kBFloat16).device(device)
+    torch::dtype(torch::kBFloat16).device(device),
+    kv_cache
     );
   load_module_from_safetensors_dir(*model, dir);
   model->eval();
-  if (device.is_cpu()) {
+  if (!kv_cache && device.is_cpu()) {
     cached_model = model;
   }
   return model;
@@ -489,6 +562,62 @@ TEST(Model, Qwen35Lm) {
   auto ref = data.at("logits").toTensor();
   ASSERT_EQ(output.scalar_type(), ref.scalar_type());
   ASSERT_TRUE(check_close("logits", output, ref, 1e-4, 1e-4));
+}
+
+TEST(Model, Qwen35ModelCache) {
+  std::string content;
+  ASSERT_EQ(0, mycommon::file_read("./test_model.pt", content));
+  auto data = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end())).toGenericDict();
+  auto ids = data.at("ids").toTensor().contiguous();
+  const int seq_len = ids.numel();
+  ASSERT_GE(seq_len, 4);
+  auto ref = data.at("last_hidden_state").toTensor();
+  const std::string dir = data.at("model_dir").toStringRef();
+  auto config = nlohmann::json::parse(std::ifstream(dir + "/config.json")).at("text_config");
+  const auto types = config.at("layer_types").get<std::vector<std::string>>();
+  KVCache cache(std::count(types.begin(), types.end(), "full_attention"), 1,
+                config.at("num_key_value_heads").get<int>(), config.at("head_dim").get<int>(),
+                seq_len, torch::kBFloat16);
+  auto lm = InitModel(dir, torch::kCPU, &cache);
+  auto tokens = ids.data_ptr<int64_t>();
+  // 最后三个位置逐 token 续算，逐段对比最终 RMSNorm 输出。
+  for (int start = 0; start < seq_len; ) {
+    SCOPED_TRACE(start);
+    const int end = start == 0 ? seq_len - 3 : start + 1;
+    std::vector<int64_t> input(tokens + start, tokens + end);
+    auto hidden = lm->model->forward(input, start);
+    ASSERT_TRUE(check_close("cached_hidden", hidden, ref.slice(1, start, end), 1e-4, 1e-4));
+    start = end;
+  }
+}
+
+TEST(Model, Qwen35LmCache) {
+  std::string content;
+  ASSERT_EQ(0, mycommon::file_read("./test_lm.pt", content));
+  auto data = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end())).toGenericDict();
+  auto ids = data.at("ids").toTensor().contiguous();
+  const int seq_len = ids.numel();
+  ASSERT_GE(seq_len, 4);
+  auto ref = data.at("logits").toTensor();
+  const std::string dir = data.at("model_dir").toStringRef();
+  auto config = nlohmann::json::parse(std::ifstream(dir + "/config.json")).at("text_config");
+  const auto types = config.at("layer_types").get<std::vector<std::string>>();
+  KVCache cache(std::count(types.begin(), types.end(), "full_attention"), 1,
+                config.at("num_key_value_heads").get<int>(), config.at("head_dim").get<int>(),
+                seq_len, torch::kBFloat16);
+  auto lm = InitModel(dir, torch::kCPU, &cache);
+  auto tokens = ids.data_ptr<int64_t>();
+  // 固定输入，逐步对比最后一行 logits 和选出的 token。
+  for (int start = 0; start < seq_len; ) {
+    SCOPED_TRACE(start);
+    const int end = start == 0 ? seq_len - 3 : start + 1;
+    std::vector<int64_t> input(tokens + start, tokens + end);
+    auto logits = lm->forward(input, /*logits_to_keep=*/1, start);
+    auto expected = ref.narrow(1, end - 1, 1);
+    ASSERT_TRUE(check_close("cached_logits", logits, expected, 1e-4, 1e-4));
+    ASSERT_TRUE(torch::equal(logits.argmax(-1), expected.argmax(-1)));
+    start = end;
+  }
 }
 
 TEST(Model, Qwen35Runner) {

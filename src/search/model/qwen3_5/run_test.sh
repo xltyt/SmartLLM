@@ -30,6 +30,7 @@ for MODEL_NAME in "${MODEL_NAMES[@]}"; do
   cd "${TEST_DIR}/${MODEL_NAME}"
   if [ $BASE -eq 1 ]; then
     export OMP_NUM_THREADS=32
+    MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter='Qwen35CacheTest.*' "$@"
     
     MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_emb.py
     MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelEmb "$@"
@@ -57,9 +58,11 @@ for MODEL_NAME in "${MODEL_NAMES[@]}"; do
     if [ "$FULL" = "1" ]; then
       MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_model.py
       MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Model "$@"
+      MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35ModelCache "$@"
       
       MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_lm.py
       MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Lm "$@"
+      MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35LmCache "$@"
       
       #MODEL_NAME=${MODEL_NAME} python ${CUR_DIR}/test_runner.py
       #MODEL_NAME=${MODEL_NAME} LD_LIBRARY_PATH=${ROOT_DIR}/${ARCH_NAME}/local/torch/cpu/lib/:$LD_LIBRARY_PATH "${TEST_BIN}" --gtest_filter=Model.Qwen35Runner "$@"

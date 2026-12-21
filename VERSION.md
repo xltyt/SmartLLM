@@ -70,3 +70,4 @@
 | 2026-12-19 | qwen3.8: gdn增加conv state |
 |            | 支持ppu(SAIL) |
 | 2026-12-19 | qwen3.8: gdn增加recurrent state |
+| 2026-12-21 | qwen3.8: gdn增量支持layer/model/lm |
