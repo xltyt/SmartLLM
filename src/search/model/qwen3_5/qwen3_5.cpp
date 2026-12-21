@@ -268,6 +268,52 @@ static std::pair<torch::Tensor, torch::Tensor> apply_rotary_pos_emb(
           torch::cat({k_embed, key.slice(-1, rotary_dim)}, -1)};
 }
 
+#if USE_QWEN35_FA && USE_HIP
+// src/3rd_party/flash-attention/pkg/csrc/flash_attn_ck/flash_api.cpp
+// CK exports these C++ entry points from flash_attn_2_cuda.
+std::vector<at::Tensor> mha_fwd(
+  at::Tensor&, const at::Tensor&, const at::Tensor&,
+  std::optional<at::Tensor>&, std::optional<at::Tensor>&,
+  float, float, bool, int, int, float, bool, std::optional<at::Generator>);
+std::vector<at::Tensor> mha_fwd_kvcache(
+  at::Tensor&, const at::Tensor&, const at::Tensor&,
+  std::optional<const at::Tensor>&, std::optional<const at::Tensor>&, std::optional<const at::Tensor>&,
+  std::optional<const at::Tensor>&, std::optional<const at::Tensor>&, std::optional<const at::Tensor>&,
+  std::optional<const at::Tensor>&, std::optional<at::Tensor>&, std::optional<at::Tensor>&,
+  std::optional<at::Tensor>&, float, bool, int, int, float, bool, int);
+#endif
+
+#if USE_QWEN35_FA
+static torch::Tensor flash_attention_forward(
+  const torch::Tensor& query, const torch::Tensor& key, const torch::Tensor& value,
+  const Qwen35FlashAttention& flash, double scale) {
+  const c10::DeviceGuard guard(query.device());
+  // [B,H,T,D] -> [B,T,H,D] 仅调整 stride，保留 4 个 KV 头。KV 已由上层写入。
+  auto q = query.transpose(1, 2);
+  auto k = key.transpose(1, 2);
+  auto v = value.transpose(1, 2);
+#if USE_SAIL
+  // SAIL FA3 比上游多了可选参数 s_aux，按注册的 schema 补齐默认值。
+  static const auto op = c10::Dispatcher::singleton().findSchemaOrThrow("flash_attn_3::fwd", "");
+  c10::Stack args{q, k, v};
+  op.schema().checkAndNormalizeInputs(args, {
+    {"seqused_k", flash.lengths}, {"softmax_scale", scale}, {"is_causal", !flash.lengths.has_value()}
+  });
+  op.callBoxed(&args);
+  return args.front().toTensor();
+#elif USE_HIP
+  std::optional<at::Tensor> out, alibi;
+  if (!flash.lengths) {
+    return mha_fwd(q, k, v, out, alibi, 0.f, scale, true, -1, -1, 0.f, false, std::nullopt)[0];
+  }
+  std::optional<const at::Tensor> none, lengths = *flash.lengths;
+  std::optional<at::Tensor> block_table;
+  return mha_fwd_kvcache(q, k, v, none, none, lengths, none, none, none, none,
+                         block_table, alibi, out, scale, false, -1, -1, 0.f, false, 0)[0];
+#endif
+}
+#endif
+
 static std::pair<torch::Tensor, torch::Tensor> eager_attention_forward(
   const torch::Tensor& query,
   const torch::Tensor& key,
@@ -320,7 +366,8 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
   const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
   const std::optional<torch::Tensor>& attention_mask,
   int start_pos /*= 0*/,
-  const DecodeContext* decode_context
+  const DecodeContext* decode_context,
+  const Qwen35FlashAttention* flash
   ) {
   const auto batch_size = hidden_states.size(0);
   const auto seq_len = hidden_states.size(1);
@@ -349,7 +396,7 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
     query, key, std::get<0>(position_embeddings), std::get<1>(position_embeddings)
     );
 
-  // 缓存旋转后的 K 和原始 V，GQA 扩展留给 eager_attention_forward。
+  // 缓存旋转后的 K 和原始 V。
   if (decode_context) {
     std::tie(key, value) = _kv_cache->update_static(_kv_cache_idx, key, value, *decode_context);
   }
@@ -357,9 +404,18 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
     std::tie(key, value) = _kv_cache->update(_kv_cache_idx, key, value, start_pos);
   }
 
-  auto [attn_output, attn_weights] = eager_attention_forward(
-    query, key, value, _num_key_value_groups, attention_mask, std::pow(_head_dim, -0.5)
-    );
+  const double scale = std::pow(_head_dim, -0.5);
+  torch::Tensor attn_output, attn_weights;
+#if USE_QWEN35_FA
+  if (flash) {
+    attn_output = flash_attention_forward(query, key, value, *flash, scale);
+  }
+  else
+#endif
+  {
+    std::tie(attn_output, attn_weights) = eager_attention_forward(
+      query, key, value, _num_key_value_groups, attention_mask, scale);
+  }
   attn_output = attn_output.reshape({batch_size, seq_len, -1});
   return {o_proj->forward(attn_output * gate.sigmoid()), attn_weights};
 }
@@ -456,7 +512,8 @@ torch::Tensor Qwen35DecoderLayer::forward(
   torch::Tensor* conv_state,
   torch::Tensor* recurrent_state,
   const DecodeContext* decode_context,
-  torch::Tensor* residual
+  torch::Tensor* residual,
+  const Qwen35FlashAttention* flash
   ) {
   TORCH_CHECK(linear_attn || self_attn, "Decoder forward requires a complete layer configuration");
   auto skip = residual ? *residual : torch::Tensor();
@@ -478,7 +535,7 @@ torch::Tensor Qwen35DecoderLayer::forward(
     x = linear_attn->forward(x, conv_state, recurrent_state, attention_mask);
   }
   else {
-    x = std::get<0>(self_attn->forward(x, position_embeddings, attention_mask, start_pos, decode_context));
+    x = std::get<0>(self_attn->forward(x, position_embeddings, attention_mask, start_pos, decode_context, flash));
   }
   auto output = mlp->forward(post_attention_layernorm->forward(x, &skip));
   if (residual) {
@@ -598,7 +655,8 @@ Qwen35Model::Qwen35Model(
   KVCache* kv_cache,
   int max_batch_size
   ) :
-  _use_cache(kv_cache != nullptr) {
+  _use_cache(kv_cache != nullptr),
+  _flash_supported(num_heads == 24 && num_kv_heads == 4 && head_dim == 256) {
 
   TORCH_CHECK(max_batch_size > 0, "max_batch_size must be positive");
   auto options = torch::nn::EmbeddingOptions(vocab_size, hidden_size)
@@ -746,6 +804,18 @@ torch::Tensor Qwen35Model::forward_hidden(
 
   auto position_embeddings = this->rotary_emb->forward(hidden_states, position_ids);
   std::optional<torch::Tensor> attention_mask;
+  std::optional<Qwen35FlashAttention> flash;
+#if USE_QWEN35_FA
+  if (_flash_supported && hidden_states.is_cuda() &&
+      (hidden_states.scalar_type() == torch::kBFloat16 || hidden_states.scalar_type() == torch::kHalf)) {
+    flash.emplace();
+    if (decode_context) {
+      // 当前 token 已写入 KV，长度包含当前位置。只算一次，所有层共用，Graph 回放时随 positions 更新。
+      flash->lengths = (decode_context->positions.expand({batch_size}) + 1).to(torch::kInt32);
+    }
+  }
+  else
+#endif
   if (decode_context) {
     // 每行只读到自己的当前位置，屏蔽较短请求的 padding 和旧 KV。
     auto slots = torch::arange(decode_context->context_len, position_ids.options());
@@ -780,7 +850,8 @@ torch::Tensor Qwen35Model::forward_hidden(
       use_gdn_cache ? &conv_state : nullptr,
       use_gdn_cache ? &recurrent_state : nullptr,
       decode_context,
-      &residual
+      &residual,
+      flash ? &*flash : nullptr
       );
   }
   return norm->forward(hidden_states, residual.defined() ? &residual : nullptr);

@@ -131,6 +131,26 @@ else
   endif
 endif
 
+# Use the compiled FlashAttention extension matching the active LibTorch.
+ifneq ($(SAIL_MODE)$(filter hip,$(MODE)),)
+  FA_SITE := $(abspath $(TORCH_ROOT)/..)
+  FA_PKG := $(CURRENT_DIR)/../3rd_party/flash-attention/pkg
+  ifneq ($(SAIL_MODE),)
+    FA_LIB ?= $(firstword $(wildcard $(FA_SITE)/flash_attn_3/_C*.so))
+  else
+    FA_LIB ?= $(firstword $(wildcard $(FA_PKG)/flash_attn_2_cuda*.so $(FA_SITE)/flash_attn_2_cuda*.so))
+  endif
+  ifneq ($(FA_LIB),)
+    FA_PYTHON_NAME := $(notdir $(abspath $(FA_SITE)/..))
+    FA_PYTHON ?= $(or $(wildcard $(FA_SITE)/../../lib$(FA_PYTHON_NAME).so),-l$(FA_PYTHON_NAME))
+    CFLAGS += -DUSE_QWEN35_FA=1
+    TORCH_LIB += -Wl,--no-as-needed -ltorch $(FA_LIB) $(FA_PYTHON) -Wl,--as-needed -Wl,-rpath,$(FA_SITE)/../..
+    ifeq ($(MODE),hip)
+      TORCH_LIB += -Wl,--no-as-needed -ltorch_python -Wl,--as-needed
+    endif
+  endif
+endif
+
 CUDA_INCLUDE ?= 
 ifeq ($(MODE),gpu)
   CUDA_INCLUDE = -I/usr/local/cuda-$(CUDA_VERSION)/include
@@ -425,6 +445,11 @@ $(OBJS_DIR)/search.pb.o $(OBJS_DIR)/main.o: INCLUDES := -I$(THIRD_DIR)/include/ 
 
 ifneq ($(QWEN35_GPU_OBJ),)
 $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME): $(QWEN35_GPU_OBJ)
+$(OBJS_DIR)/model/qwen3_5/qwen3_5.o: Makefile $(OBJS_DIR)/.flash-attn-$(if $(FA_LIB),1,0)
+$(OBJS_DIR)/.flash-attn-$(if $(FA_LIB),1,0):
+	@mkdir -p $(@D)
+	@rm -f $(@D)/.flash-attn-0 $(@D)/.flash-attn-1
+	@touch $@
 $(QWEN35_GPU_OBJ): model/qwen3_5/qwen35_rms.cu model/qwen3_5/qwen3_5_utils.h
 	@mkdir -p $(@D)
 ifeq ($(MODE),hip)

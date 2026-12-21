@@ -76,6 +76,11 @@ private:
   torch::nn::Linear out_proj{nullptr};
 };
 
+// 仅模型内部的因果注意力使用 FA。Prefill 按因果关系计算，Decode 按行给出有效 KV 长度。
+struct Qwen35FlashAttention {
+  std::optional<torch::Tensor> lengths;
+};
+
 class Qwen35Attention : public torch::nn::Module {
 public:
   void prepare_fused_weights();
@@ -95,7 +100,8 @@ public:
     const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
     const std::optional<torch::Tensor>& attention_mask,
     int start_pos = 0,
-    const DecodeContext* decode_context = nullptr
+    const DecodeContext* decode_context = nullptr,
+    const Qwen35FlashAttention* flash = nullptr
     );
 
 private:
@@ -159,7 +165,8 @@ public:
     torch::Tensor* conv_state = nullptr,
     torch::Tensor* recurrent_state = nullptr,
     const DecodeContext* decode_context = nullptr,
-    torch::Tensor* residual = nullptr
+    torch::Tensor* residual = nullptr,
+    const Qwen35FlashAttention* flash = nullptr
     );
 
   std::shared_ptr<Qwen35RMSNorm> input_layernorm{nullptr};
@@ -247,6 +254,7 @@ private:
                                int start_pos, const std::optional<torch::Tensor>& padding_mask,
                                const DecodeContext* decode_context, int64_t first_slot = 0);
   bool _use_cache = false;
+  bool _flash_supported = false;
   // 两组状态按 GDN 层的出现顺序使用相同的下标。
   std::vector<torch::Tensor> _conv_states;
   std::vector<torch::Tensor> _recurrent_states;
