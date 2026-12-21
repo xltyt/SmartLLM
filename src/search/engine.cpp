@@ -1,3 +1,6 @@
+#if USE_HIP
+#define C10_USE_GLOG
+#endif
 #include "engine.h"
 #include <timer.h>
 #include <algorithm>
@@ -325,11 +328,14 @@ void Engine::run(
       preserve_profile_sigint = needs_profile_signal_workaround();
       profile_config = init_profile(profile_dir, session_dir, preserve_profile_sigint, tp_devices);
     }
-    const auto dtype = torch::kBFloat16;
 #else
     if (!profile_dir.empty()) {
       throw std::invalid_argument("Profiling requires an NPU build");
     }
+#endif
+#if USE_NPU || USE_HIP
+    const auto dtype = torch::kBFloat16;
+#else
     const auto dtype = torch::kHalf;
 #endif
     // Runner is destroyed on the inference thread before NPU finalization.

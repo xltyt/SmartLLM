@@ -166,6 +166,26 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   auto query = qkv[0].reshape({batch_size, seq_len, -1, _head_k_dim});
   auto key = qkv[1].reshape({batch_size, seq_len, -1, _head_k_dim});
   auto value = qkv[2].reshape({batch_size, seq_len, -1, _head_v_dim});
+  auto project = [&](const torch::Tensor& output) {
+    auto normed = norm->forward(output.reshape({-1, _head_v_dim}), z);
+    return out_proj->forward(normed.reshape({batch_size, seq_len, _value_dim}));
+  };
+#if USE_SAIL_PLA || USE_HIP_AITER_GDN
+  // 专用算子直接处理 27B 的分组头。其他配置保留原始递推。
+  const bool use_fused_gdn = query.is_cuda() && query.size(2) == 16 && value.size(2) == 48 &&
+    _head_k_dim == 128 && _head_v_dim == 128 && (!initial_state || initial_state->is_contiguous()) &&
+#if USE_HIP_AITER_GDN
+    aiter_gdn_supported(query);
+#else
+    (query.scalar_type() == torch::kBFloat16 || query.scalar_type() == torch::kHalf);
+#endif
+  // Decode 接收原始 a/b，在当前槽位视图上直接更新状态。
+  if (use_fused_gdn && seq_len == 1 && initial_state && !padding_mask) {
+    return project(gpu_gdn_decode(query, key, value, a, b, A_log, dt_bias, *initial_state));
+  }
+#else
+  constexpr bool use_fused_gdn = false;
+#endif
   auto beta = b.sigmoid();
   auto g = -A_log.to(torch::kFloat32).exp() * torch::softplus(a.to(torch::kFloat32) + dt_bias);
   if (padding_mask) {
@@ -174,22 +194,17 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
     g.masked_fill_(padding, 0);
     beta.masked_fill_(padding, 0);
   }
-  if (_num_key_value_groups > 1) {
+  if (!use_fused_gdn && _num_key_value_groups > 1) {
     query = query.repeat_interleave(_num_key_value_groups, 2);
     key = key.repeat_interleave(_num_key_value_groups, 2);
   }
 
   // Prefill 从零矩阵开始，Decode 或后续分块从上一次的最终矩阵继续递推。
-  auto [output, state] = torch_recurrent_gated_delta_rule(
-    query,
-    key,
-    value,
-    g,
-    beta,
-    initial_state,
-    recurrent_state != nullptr,
-    true
-    );
+  auto [output, state] =
+#if USE_SAIL_PLA || USE_HIP_AITER_GDN
+    use_fused_gdn ? gpu_gdn_prefill(query, key, value, g, beta, initial_state, recurrent_state != nullptr) :
+#endif
+    torch_recurrent_gated_delta_rule(query, key, value, g, beta, initial_state, recurrent_state != nullptr, true);
   if (recurrent_state) {
     if (recurrent_state->defined()) {
       recurrent_state->copy_(state.value());
@@ -198,8 +213,7 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
       *recurrent_state = state.value();
     }
   }
-  output = norm->forward(output.reshape({-1, _head_v_dim}), z);
-  return out_proj->forward(output.reshape({batch_size, seq_len, _value_dim}));
+  return project(output);
 }
 
 Qwen35Attention::Qwen35Attention(

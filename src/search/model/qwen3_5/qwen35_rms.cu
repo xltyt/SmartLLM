@@ -65,9 +65,9 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
       residual ? skip.data_ptr<scalar_t>() : nullptr, residual ? sum.data_ptr<scalar_t>() : nullptr,
       output.data_ptr<scalar_t>(), width, eps);
   });
-#if USE_HIP
+#if USE_HIP && defined(C10_HIP_KERNEL_LAUNCH_CHECK)
   C10_HIP_KERNEL_LAUNCH_CHECK();
-#elif USE_SAIL
+#else
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 #endif
   if (residual) *residual = sum;

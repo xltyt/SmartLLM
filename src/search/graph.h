@@ -68,7 +68,7 @@ private:
   using Stream = c10_npu::NPUStream;
   using Graph = c10_npu::NPUGraph;
 #elif USE_HIP
-  using Stream = c10::hip::HIPStreamMasqueradingAsCUDA;
+  using Stream = decltype(c10::hip::getCurrentHIPStreamMasqueradingAsCUDA(0));
   // LibTorch ROCm retains the CUDAGraph class name in HIPGraph.h.
   using Graph = at::cuda::CUDAGraph;
 #elif USE_SAIL

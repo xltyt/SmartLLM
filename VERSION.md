@@ -77,3 +77,4 @@
 |            | qwen3.8: MLP Gate/Up 融合 |
 |            | qwen3.8: self attn QKV 融合 |
 |            | qwen3.8: rms融合 |
+| 2026-12-22 | qwen3.8: gdn算子替换 |

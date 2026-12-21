@@ -82,12 +82,32 @@ ifneq ($(SAIL_MODE),)
   QWEN35_GPU_OBJ := $(OBJS_DIR)/model/qwen3_5/qwen35_rms.o
   TORCH_LIB = -Wl,--no-as-needed -ltorch_cuda -lc10_cuda -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
   TORCH_LIB += -L$(SAIL_CUDA_HOME)/lib64 -lcudart -Wl,-rpath,$(SAIL_CUDA_HOME)/lib64 -Wl,-rpath,$(TORCH_ROOT)/lib
+  # PLA 1.1 exports the native FlashQLA and v-last entry points from its Torch extensions.
+  SAIL_SITE := $(abspath $(TORCH_ROOT)/..)
+  SAIL_PLA ?= $(if $(wildcard $(SAIL_SITE)/pla-1.1.0*.dist-info),1,0)
+  ifeq ($(SAIL_PLA),1)
+    PLA_LIBS := $(wildcard $(SAIL_SITE)/pla/prefill/flashqla/_C*.so $(SAIL_SITE)/pla/decode/gdn/v_last/_C*.so)
+    ifneq ($(words $(PLA_LIBS)),2)
+      $(error SAIL_PLA=1 requires PLA 1.1 FlashQLA and v-last in $(SAIL_SITE))
+    endif
+    CFLAGS += -DUSE_SAIL_PLA=1
+    PLA_PYTHON := $(abspath $(SAIL_SITE)/../../lib$(notdir $(abspath $(SAIL_SITE)/..)).so)
+    TORCH_LIB += $(PLA_LIBS) -Wl,--no-as-needed -ltorch_python $(PLA_PYTHON) -Wl,--as-needed
+    TORCH_LIB += -Wl,-rpath,$(SAIL_SITE)/../..
+  endif
 else ifeq ($(MODE),hip)
   ROCM_HOME ?= $(if $(ROCM_PATH),$(ROCM_PATH),/opt/rocm)
   HIPCC ?= $(ROCM_HOME)/bin/hipcc
   HIP_ARCH_FLAGS ?= $(addprefix --offload-arch=,$(subst ;, ,$(PYTORCH_ROCM_ARCH)))
   QWEN35_GPU_OBJ := $(OBJS_DIR)/model/qwen3_5/qwen35_rms.o
   TORCH_ROOT ?= $(THIRD_DIR)/torch/hip
+  PYTHON ?= python3
+  AITER_GDN_DIR := $(abspath $(TORCH_ROOT)/../aiter/ops/triton/_triton_kernels/gated_delta_net/decode)
+  AITER_GDN_SOURCES := $(addprefix $(AITER_GDN_DIR)/,fused_recurrent.py fused_sigmoid_gating_recurrent.py)
+  HIP_AITER_GDN ?= $(if $(and $(filter gfx950,$(PYTORCH_ROCM_ARCH)),$(filter 2,$(words $(wildcard $(AITER_GDN_SOURCES))))),1,0)
+  ifeq ($(HIP_AITER_GDN),1)
+    CFLAGS += -DUSE_HIP_AITER_GDN=1
+  endif
   TORCH_CXX11_ABI ?= 1
   TORCH_INCLUDE = -I$(ROCM_HOME)/include
   TORCH_LIB = -Wl,--no-as-needed -ltorch_hip -lc10_hip -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
@@ -425,6 +445,21 @@ $(TEST_DIR)/$(TEST_TOKEN_MODULE_NAME) : \
 	$(OBJS_DIR)/token/qwen_token.o
 	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) $(WEB_LIBPATHS) $(WEB_LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
+
+ifeq ($(MODE),hip)
+# Rebuild both sides of the dispatch when switching between AITER and the reference.
+$(OBJS_DIR)/model/qwen3_5/qwen3_5.o $(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o: $(OBJS_DIR)/.aiter-gdn-$(HIP_AITER_GDN)
+$(OBJS_DIR)/.aiter-gdn-$(HIP_AITER_GDN):
+	@mkdir -p $(@D)
+	@rm -f $(@D)/.aiter-gdn-0 $(@D)/.aiter-gdn-1
+	@touch $@
+ifeq ($(HIP_AITER_GDN),1)
+$(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o: $(OBJS_DIR)/qwen35_aiter_gdn.inc
+$(OBJS_DIR)/qwen35_aiter_gdn.inc: model/qwen3_5/compile_aiter_gdn.py $(AITER_GDN_SOURCES)
+	@mkdir -p $(@D)
+	$(PYTHON) $< $@
+endif
+endif
 
 # Shared cache and model declarations are used across directory boundaries.
 $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o $(OBJS_DIR)/model/qwen3_5/qwen3_5.o: model/qwen3_5/qwen3_5.h model/qwen3_5/qwen3_5_utils.h kv_cache.h model/model.h

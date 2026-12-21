@@ -11,6 +11,21 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
                            float eps, torch::Tensor* residual = nullptr);
 #endif
 
+#if USE_HIP_AITER_GDN
+bool aiter_gdn_supported(const torch::Tensor& q);
+#endif
+#if USE_SAIL_PLA || USE_HIP_AITER_GDN
+// Both kernels use grouped Q/K heads. The FP32 state is [B, HV, K, V].
+torch::Tensor gpu_gdn_decode(
+  const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+  const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& A_log,
+  const torch::Tensor& dt_bias, torch::Tensor& state);
+std::tuple<torch::Tensor, std::optional<torch::Tensor>> gpu_gdn_prefill(
+  const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+  const torch::Tensor& g, const torch::Tensor& beta,
+  const std::optional<torch::Tensor>& initial_state, bool output_final_state);
+#endif
+
 // Ref: transformers/models/qwen3_5/modeling_qwen3_5.py
 // Q/K: [B, T, H, Dk], V: [B, T, H, Dv], g/beta: [B, T, H].
 // Q/K heads are already expanded to match V. State: [B, H, Dk, Dv].
