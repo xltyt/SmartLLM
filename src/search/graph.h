@@ -5,11 +5,17 @@
 #include <torch/torch.h>
 #include <vector>
 
-#if USE_NPU
 #include <memory>
 #include <optional>
+#if USE_NPU
 #include <torch_npu/csrc/core/npu/NPUGraph.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
+#elif USE_HIP
+#include <ATen/hip/HIPGraph.h>
+#include <ATen/hip/impl/HIPStreamMasqueradingAsCUDA.h>
+#elif USE_SAIL
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDAStream.h>
 #endif
 
 class LanguageModel;
@@ -26,6 +32,7 @@ public:
     Discard
   };
   static bool supported();
+  static bool supports_device(torch::Device device);
   DecodeGraph(
     LanguageModel& model,
     int64_t context_len,
@@ -58,15 +65,26 @@ private:
   bool _capture_failed = false;
 
 #if USE_NPU
+  using Stream = c10_npu::NPUStream;
+  using Graph = c10_npu::NPUGraph;
+#elif USE_HIP
+  using Stream = c10::hip::HIPStreamMasqueradingAsCUDA;
+  // LibTorch ROCm retains the CUDAGraph class name in HIPGraph.h.
+  using Graph = at::cuda::CUDAGraph;
+#elif USE_SAIL
+  using Stream = c10::cuda::CUDAStream;
+  using Graph = at::cuda::CUDAGraph;
+#endif
+#if USE_NPU || USE_HIP || USE_SAIL
   void update_inputs(
     const std::vector<int64_t>& token_ids,
     const std::vector<int64_t>& positions
     );
-  void order_stream(c10_npu::NPUStream current);
+  void order_stream(Stream current);
   void capture(
     const std::vector<int64_t>& token_ids,
     const std::vector<int64_t>& positions,
-    c10_npu::NPUStream caller_stream
+    Stream caller_stream
     );
 
   torch::Tensor _host_input;
@@ -74,10 +92,10 @@ private:
   torch::Tensor _token;
   torch::Tensor _position;
   torch::Tensor _output;
-  std::optional<c10_npu::NPUStream> _previous_stream;
-  std::optional<c10_npu::NPUStream> _capture_stream;
+  std::optional<Stream> _previous_stream;
+  std::optional<Stream> _capture_stream;
   // Allocate lazily under the device guard; destroy before its IO references.
-  std::unique_ptr<c10_npu::NPUGraph> _graph;
+  std::unique_ptr<Graph> _graph;
 #endif
 };
 

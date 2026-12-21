@@ -3,14 +3,35 @@
 #include "kv_cache.h"
 #include <algorithm>
 #include <cmath>
+#if USE_NPU
+#include <torch_npu/csrc/aten/CustomFunctions.h>
+#endif
 
 Qwen35RMSNorm::Qwen35RMSNorm(int hidden_size, float eps, torch::TensorOptions tensor_options) :
   _eps(eps) {
   _weight = register_parameter("weight", torch::zeros({hidden_size}, tensor_options));
 }
 
-torch::Tensor Qwen35RMSNorm::forward(const torch::Tensor& x) {
-  auto x_f32 = x.to(torch::kFloat32);
+torch::Tensor Qwen35RMSNorm::forward(const torch::Tensor& x, torch::Tensor* residual) {
+#if USE_NPU
+  if (x.device().is_privateuseone()) {
+    if (!_scale.defined()) {
+      _scale = 1.0 + _weight;
+    }
+    if (residual) {
+      auto [normed, rstd, sum] = at_npu::native::custom_ops::npu_add_rms_norm(*residual, x, _scale, _eps);
+      *residual = sum;
+      return normed;
+    }
+    return std::get<0>(at_npu::native::custom_ops::npu_rms_norm(x.contiguous(), _scale, _eps));
+  }
+#elif USE_HIP || USE_SAIL
+  if (x.is_cuda()) {
+    return gpu_rms_norm(x, _weight, _eps, residual);
+  }
+#endif
+  if (residual) *residual = *residual + x;
+  auto x_f32 = (residual ? *residual : x).to(torch::kFloat32);
   auto normed = x_f32 * torch::rsqrt(x_f32.pow(2).mean(-1, true) + _eps);
   return (normed * (1.0 + _weight.to(torch::kFloat32))).to(x.scalar_type());
 }
@@ -261,6 +282,25 @@ static std::pair<torch::Tensor, torch::Tensor> eager_attention_forward(
   return {attn_output, attn_weights};
 }
 
+// 权重加载完成后按输出维拼接。原参数指向相应切片，保留 checkpoint 名称，释放旧存储。
+static torch::Tensor pack_projections(std::vector<torch::Tensor> weights) {
+  torch::NoGradGuard no_grad;
+  auto packed = torch::cat(weights, 0);
+  int64_t offset = 0;
+  for (auto& weight : weights) {
+    const auto rows = weight.size(0);
+    weight.set_data(packed.narrow(0, offset, rows));
+    offset += rows;
+  }
+  return packed;
+}
+
+void Qwen35Attention::prepare_fused_weights() {
+  if (!_qkv_weight.defined()) {
+    _qkv_weight = pack_projections({q_proj->weight, k_proj->weight, v_proj->weight});
+  }
+}
+
 std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
   const torch::Tensor& hidden_states,
   const std::tuple<torch::Tensor, torch::Tensor>& position_embeddings,
@@ -270,12 +310,26 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
   ) {
   const auto batch_size = hidden_states.size(0);
   const auto seq_len = hidden_states.size(1);
-  // Each head contains its own query and gate.
-  auto q_gate = q_proj->forward(hidden_states).view({batch_size, seq_len, -1, 2 * _head_dim}).chunk(2, -1);
+  torch::Tensor q, k, v;
+  if (_qkv_weight.defined()) {
+    auto qkv = torch::linear(hidden_states, _qkv_weight);
+    const auto q_size = q_proj->weight.size(0);
+    const auto k_size = k_proj->weight.size(0);
+    q = qkv.narrow(-1, 0, q_size);
+    k = qkv.narrow(-1, q_size, k_size);
+    v = qkv.narrow(-1, q_size + k_size, v_proj->weight.size(0));
+  }
+  else {
+    q = q_proj->forward(hidden_states);
+    k = k_proj->forward(hidden_states);
+    v = v_proj->forward(hidden_states);
+  }
+  // Qwen3.5 每个 Q 头内依次存放 query 和 gate。
+  auto q_gate = q.view({batch_size, seq_len, -1, 2 * _head_dim}).chunk(2, -1);
   auto query = q_norm->forward(q_gate[0]).transpose(1, 2);
   auto gate = q_gate[1].reshape({batch_size, seq_len, -1});
-  auto key = k_norm->forward(k_proj->forward(hidden_states).view({batch_size, seq_len, -1, _head_dim})).transpose(1, 2);
-  auto value = v_proj->forward(hidden_states).view({batch_size, seq_len, -1, _head_dim}).transpose(1, 2);
+  auto key = k_norm->forward(k.view({batch_size, seq_len, -1, _head_dim})).transpose(1, 2);
+  auto value = v.view({batch_size, seq_len, -1, _head_dim}).transpose(1, 2);
 
   std::tie(query, key) = apply_rotary_pos_emb(
     query, key, std::get<0>(position_embeddings), std::get<1>(position_embeddings)
@@ -302,7 +356,17 @@ Qwen35MLP::Qwen35MLP(int hidden_size, int intermediate_size, torch::TensorOption
   down_proj = register_module("down_proj", make_linear(intermediate_size, hidden_size, tensor_options));
 }
 
+void Qwen35MLP::prepare_fused_weights() {
+  if (!_gate_up_weight.defined()) {
+    _gate_up_weight = pack_projections({gate_proj->weight, up_proj->weight});
+  }
+}
+
 torch::Tensor Qwen35MLP::forward(const torch::Tensor& x) {
+  if (_gate_up_weight.defined()) {
+    auto gate_up = torch::linear(x, _gate_up_weight).chunk(2, -1);
+    return down_proj->forward(torch::silu(gate_up[0]) * gate_up[1]);
+  }
   return down_proj->forward(torch::silu(gate_proj->forward(x)) * up_proj->forward(x));
 }
 
@@ -377,10 +441,19 @@ torch::Tensor Qwen35DecoderLayer::forward(
   int start_pos,
   torch::Tensor* conv_state,
   torch::Tensor* recurrent_state,
-  const DecodeContext* decode_context
+  const DecodeContext* decode_context,
+  torch::Tensor* residual
   ) {
   TORCH_CHECK(linear_attn || self_attn, "Decoder forward requires a complete layer configuration");
-  auto x = input_layernorm->forward(hidden_states);
+  auto skip = residual ? *residual : torch::Tensor();
+  torch::Tensor x;
+  if (skip.defined()) {
+    x = input_layernorm->forward(hidden_states, &skip);
+  }
+  else {
+    skip = hidden_states;
+    x = input_layernorm->forward(hidden_states);
+  }
   if (linear_attn) {
     // GDN 使用二维 padding mask，Self Attention 使用加法因果掩码。
     if (attention_mask.has_value()) {
@@ -393,8 +466,13 @@ torch::Tensor Qwen35DecoderLayer::forward(
   else {
     x = std::get<0>(self_attn->forward(x, position_embeddings, attention_mask, start_pos, decode_context));
   }
-  auto residual = hidden_states + x;
-  return residual + mlp->forward(post_attention_layernorm->forward(residual));
+  auto output = mlp->forward(post_attention_layernorm->forward(x, &skip));
+  if (residual) {
+    // 将 MLP 的残差加法交给下一层的输入 RMSNorm，末层交给最终 RMSNorm。
+    *residual = skip;
+    return output;
+  }
+  return skip + output;
 }
 
 Qwen35RotaryEmbedding::Qwen35RotaryEmbedding(
@@ -669,6 +747,7 @@ torch::Tensor Qwen35Model::forward_hidden(
       );
   }
 
+  torch::Tensor residual;
   size_t gdn_idx = 0;
   for (size_t i = 0; i < this->layers->size(); i++) {
     Qwen35DecoderLayer *layer = (Qwen35DecoderLayer *)this->layers[i].get();
@@ -686,11 +765,11 @@ torch::Tensor Qwen35Model::forward_hidden(
       start_pos,
       use_gdn_cache ? &conv_state : nullptr,
       use_gdn_cache ? &recurrent_state : nullptr,
-      decode_context
+      decode_context,
+      &residual
       );
   }
-  hidden_states = this->norm->forward(hidden_states);
-  return hidden_states;
+  return norm->forward(hidden_states, residual.defined() ? &residual : nullptr);
 }
 
 // ============ Top-level Model ============
@@ -795,6 +874,16 @@ torch::Tensor Qwen35ForCausalLM::forward_static_decode(const torch::Tensor& inpu
 
 void Qwen35ForCausalLM::tie_weights() {
   lm_head->weight.copy_(model->embed_tokens->weight);
+}
+
+void Qwen35ForCausalLM::prepare_fused_weights() {
+  for (auto& module : *model->layers) {
+    auto* layer = module->as<Qwen35DecoderLayer>();
+    if (layer->self_attn) {
+      layer->self_attn->prepare_fused_weights();
+    }
+    layer->mlp->prepare_fused_weights();
+  }
 }
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

@@ -5,6 +5,12 @@
 #include <optional>
 #include <tuple>
 
+#if USE_HIP || USE_SAIL
+// 缩放系数为 1 + weight。传入 residual 时，将归一化前的和写回 residual。
+torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
+                           float eps, torch::Tensor* residual = nullptr);
+#endif
+
 // Ref: transformers/models/qwen3_5/modeling_qwen3_5.py
 // Q/K: [B, T, H, Dk], V: [B, T, H, Dv], g/beta: [B, T, H].
 // Q/K heads are already expanded to match V. State: [B, H, Dk, Dv].

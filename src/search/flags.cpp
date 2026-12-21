@@ -18,7 +18,7 @@ DEFINE_bool(ipv6, false, "");
 DEFINE_string(model_path, "", "Model directory");
 #if USE_NPU
 DEFINE_string(device, "npu:0", "Inference device");
-#elif USE_GPU || USE_SAIL
+#elif USE_GPU || USE_SAIL || USE_HIP
 DEFINE_string(device, "cuda:0", "Inference device");
 #else
 DEFINE_string(device, "cpu", "Inference device");
@@ -26,8 +26,8 @@ DEFINE_string(device, "cpu", "Inference device");
 DEFINE_string(tp_devices, "", "Comma-separated logical NPU IDs for threaded TP, e.g. 0,1; overrides device");
 DEFINE_int32(load_threads, 1, "Maximum concurrent safetensors shard reads");
 DEFINE_int32(max_seq_len, 2048, "KV cache capacity per request");
-DEFINE_int32(max_batch_size, 1, "Maximum active requests for continuous batching (CPU/NPU)");
-DEFINE_bool(decode_graph, false, "Use NPU graph for decode");
+DEFINE_int32(max_batch_size, 1, "Maximum active requests for continuous batching");
+DEFINE_bool(decode_graph, false, "Use NPU, ROCm or SAIL graph for decode");
 DEFINE_string(profile_dir, "", "NPU profiling output directory; empty disables profiling");
 
 /* vim: set expandtab nu ts=2 sw=2 sts=2: */

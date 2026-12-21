@@ -60,3 +60,15 @@ make -C src
 | 2026-12-11 | Qwen3-4B | SmartLLM | argmax放到Graph + rank0 token id输出 + TP=2 | 8 | 9.0.0 | 3/10 | 198.18 | 12.20 | 2583.5 | 81.98 | 637.4 |
 
 2026-12-11：同机同双卡 910B2，TP=2，BF16，最大序列长度 2048，输入/输出各 512 tokens，贪心生成、忽略 EOS、关闭 profiling；decode graph，vLLM 关闭 prefix caching 和 chunked prefill。TTFT/TPOT 取请求中位数；总输出吞吐包含 prefill 和 HTTP 开销
+
+# Perf(HTTP, SmartLLM / vLLM-SAIL, M890P(PPU), Qwen3.8-27B, 512/512)
+
+| Date | Model | 实现 | 优化阶段 | Batch/并发 | SAIL SDK | 预热/测量（轮） | TTFT(ms) | TPOT(ms) | Prefill(tok/s) | Output(tok/s) | 总输出吞吐(tok/s) |
+|------|------|------|------|------|------|------|------|------|------|------|------|
+| 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + Graph + continuous batching + TP=1 | 1 | 2.2.0 | 3/10 | 2124.85 | 49.76 | 241.0 | 20.10 | 18.6 |
+| 2026-12-21 | Qwen3.8-27B | vLLM 0.35.0 + vLLM-SAIL 0.35.0rc2 | FlashAttention 3 + PLA + DeepGEMM + Graph + continuous batching + TP=1 | 1 | 2.2.0 | 3/10 | 99.12 | 26.89 | 5165.6 | 37.19 | 37.0 |
+| 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + Graph + continuous batching + TP=1 | 4 | 2.2.0 | 3/10 | 5965.78 | 66.99 | 85.8 | 14.93 | 50.9 |
+| 2026-12-21 | Qwen3.8-27B | vLLM 0.35.0 + vLLM-SAIL 0.35.0rc2 | FlashAttention 3 + PLA + DeepGEMM + Graph + continuous batching + TP=1 | 4 | 2.2.0 | 3/10 | 392.56 | 27.88 | 1304.3 | 35.87 | 139.9 |
+| 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + Graph + continuous batching + TP=1 | 8 | 2.2.0 | 3/10 | 10724.17 | 88.40 | 47.7 | 11.31 | 73.7 |
+| 2026-12-21 | Qwen3.8-27B | vLLM 0.35.0 + vLLM-SAIL 0.35.0rc2 | FlashAttention 3 + PLA + DeepGEMM + Graph + continuous batching + TP=1 | 8 | 2.2.0 | 3/10 | 704.02 | 28.71 | 727.3 | 34.84 | 266.2 |
+

@@ -73,3 +73,7 @@
 | 2026-12-21 | qwen3.8: gdn增量支持layer/model/lm |
 | 2026-12-21 | qwen3.8: 增加runner(无graph/batch) |
 | 2026-12-22 | qwen3.8: 支持batch |
+| 2026-12-22 | qwen3.8: 支持graph |
+|            | qwen3.8: MLP Gate/Up 融合 |
+|            | qwen3.8: self attn QKV 融合 |
+|            | qwen3.8: rms融合 |

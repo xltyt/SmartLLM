@@ -3,11 +3,24 @@
 
 #if USE_NPU
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
+#elif USE_HIP || USE_SAIL
+#include <c10/core/DeviceGuard.h>
+#include <c10/core/StreamGuard.h>
 #endif
 
 bool DecodeGraph::supported() {
-#if USE_NPU
+#if USE_NPU || USE_HIP || USE_SAIL
   return true;
+#else
+  return false;
+#endif
+}
+
+bool DecodeGraph::supports_device(torch::Device device) {
+#if USE_NPU
+  return device.is_privateuseone();
+#elif USE_HIP || USE_SAIL
+  return device.is_cuda();
 #else
   return false;
 #endif
@@ -22,8 +35,7 @@ DecodeGraph::DecodeGraph(LanguageModel& model, int64_t context_len, int64_t voca
   _batch_size(batch_size),
   _output_mode(output) {
 
-  TORCH_CHECK(supported(), "Decode graph requires an NPU build");
-  TORCH_CHECK(_device.is_privateuseone(), "Decode graph requires an NPU model");
+  TORCH_CHECK(supports_device(_device), "Decode graph requires an NPU, ROCm or SAIL model");
   TORCH_CHECK(vocab_size > 0, "Decode graph requires a positive vocabulary size");
   // KVCache validates batch and capacity during the warmup before capture.
   TORCH_CHECK(context_len > 0 && batch_size > 0,
@@ -31,7 +43,7 @@ DecodeGraph::DecodeGraph(LanguageModel& model, int64_t context_len, int64_t voca
 }
 
 DecodeGraph::~DecodeGraph() {
-#if USE_NPU
+#if USE_NPU || USE_HIP || USE_SAIL
   try {
     if (_previous_stream) {
       _previous_stream->synchronize();
@@ -53,7 +65,7 @@ torch::Tensor DecodeGraph::select_output(torch::Tensor logits) const {
   return _output_mode == Output::TokenIds ? torch::argmax(logits, -1) : logits;
 }
 
-#if USE_NPU
+#if USE_NPU || USE_HIP || USE_SAIL
 void DecodeGraph::update_inputs(
   const std::vector<int64_t>& token_ids,
   const std::vector<int64_t>& positions
@@ -67,7 +79,7 @@ void DecodeGraph::update_inputs(
   _device_input.copy_(_host_input, /*non_blocking=*/false);
 }
 
-void DecodeGraph::order_stream(c10_npu::NPUStream current) {
+void DecodeGraph::order_stream(Stream current) {
   // Static IO and the KV cache cannot be used concurrently on two streams.
   if (_previous_stream && *_previous_stream != current) {
     _previous_stream->synchronize();
@@ -78,19 +90,29 @@ void DecodeGraph::order_stream(c10_npu::NPUStream current) {
 void DecodeGraph::capture(
   const std::vector<int64_t>& token_ids,
   const std::vector<int64_t>& positions,
-  c10_npu::NPUStream caller_stream
+  Stream caller_stream
   ) {
+#if USE_HIP
+  _capture_stream = c10::hip::getStreamFromPoolMasqueradingAsCUDA(false, _device.index());
+#elif USE_SAIL
+  _capture_stream = c10::cuda::getStreamFromPool(false, _device.index());
+#else
   _capture_stream = c10_npu::getNPUStreamFromPool(_device.index());
-  _graph = std::make_unique<c10_npu::NPUGraph>();
+#endif
+  _graph = std::make_unique<Graph>();
   _host_input = torch::empty({2 * _batch_size}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
   _device_input = torch::empty({2 * _batch_size}, torch::TensorOptions().dtype(torch::kInt64).device(_device));
   _token = _device_input.narrow(0, 0, _batch_size).view({_batch_size, 1});
   _position = _device_input.narrow(0, _batch_size, _batch_size);
   update_inputs(token_ids, positions);
   caller_stream.synchronize();  // Includes the preceding eager prefill.
+#if USE_HIP || USE_SAIL
+  c10::StreamGuard stream_guard(*_capture_stream);
+#else
   c10_npu::NPUStreamGuard stream_guard(*_capture_stream);
+#endif
   DecodeContext context{_position, _context_len};
-  // Repeatedly overwrite the same current KV slot, never advance the cache.
+  // Engine captures with dummy requests before serving. GDN warmups advance state.
   // Lazy initialization/compilation must finish before capture begins.
   for (int i = 0; i < 3; ++i) {
     (void)select_output(_model.forward_static_decode(_token, context));
@@ -114,7 +136,7 @@ void DecodeGraph::capture(
         _graph->capture_end();
       }
       catch (...) {
-        TORCH_WARN("Failed to close NPU capture; runtime recovery is required");
+        TORCH_WARN("Failed to close graph capture; runtime recovery is required");
       }
     }
     // Do not silently execute eager work on a potentially invalid capture stream.
@@ -134,7 +156,7 @@ torch::Tensor DecodeGraph::forward(
   const std::vector<int64_t>& positions
   ) {
   torch::NoGradGuard no_grad;
-  TORCH_CHECK(!_capture_failed, "Previous NPU graph capture failed; recover the runtime before continuing");
+  TORCH_CHECK(!_capture_failed, "Previous graph capture failed; recover the runtime before continuing");
   TORCH_CHECK(!_model.is_training(), "Decode graph requires eval mode");
   TORCH_CHECK(token_ids.size() == static_cast<size_t>(_batch_size) &&
               positions.size() == token_ids.size(), "Decode rows must match the captured batch size");
@@ -144,9 +166,17 @@ torch::Tensor DecodeGraph::forward(
     TORCH_CHECK(token_ids[b] >= 0 && token_ids[b] < _vocab_size,
                 "Decode token is outside the vocabulary");
   }
-#if USE_NPU
+#if USE_NPU || USE_HIP || USE_SAIL
+#if USE_HIP
+  c10::DeviceGuard device_guard(_device);
+  auto stream = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA(_device.index());
+#elif USE_SAIL
+  c10::DeviceGuard device_guard(_device);
+  auto stream = c10::cuda::getCurrentCUDAStream(_device.index());
+#else
   c10_npu::NPUGuard device_guard(_device);
   auto stream = c10_npu::getCurrentNPUStream(_device.index());
+#endif
   order_stream(stream);
   try {
     if (_captures == 0) {
@@ -165,7 +195,7 @@ torch::Tensor DecodeGraph::forward(
     throw;
   }
 #else
-  TORCH_CHECK(false, "Decode graph requires an NPU build");
+  TORCH_CHECK(false, "Decode graph requires an NPU, ROCm or SAIL build");
 #endif
 }
 

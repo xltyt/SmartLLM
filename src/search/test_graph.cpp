@@ -10,7 +10,7 @@
 #include "graph.h"
 #include "model/qwen3/qwen3.h"
 
-DEFINE_bool(decode_graph, false, "Use NPU graph for single-token decode; prefill remains eager");
+DEFINE_bool(decode_graph, false, "Use NPU, ROCm or SAIL graph for single-token decode; prefill remains eager");
 
 namespace {
 
@@ -38,6 +38,8 @@ class GraphTest : public ::testing::Test {
   static void SetUpTestSuite() {
 #if USE_NPU
     device = prepare_test_npu();
+#elif USE_HIP || USE_SAIL
+    device = torch::Device(torch::kCUDA, 0);
 #endif
   }
 
@@ -101,7 +103,7 @@ TEST_F(GraphTest, MatchesEagerAcrossPositionsAndStaleCacheTail) {
       << "position " << pos
       << ", max_abs_error " << (actual_fp32 - expected_fp32).abs().max().item<float>();
   }
-#if USE_NPU
+#if USE_NPU || USE_HIP || USE_SAIL
   if (FLAGS_decode_graph) {
     DecodeGraph graph(model, 32, 64);
     EXPECT_THROW(graph.forward(1, -1), c10::Error);
@@ -137,7 +139,7 @@ TEST_F(GraphTest, MatchesEagerAcrossPositionsAndStaleCacheTail) {
   EXPECT_EQ(frequency_address, model.named_buffers()["model.rotary_emb.inv_freq"].data_ptr());
 }
 
-#if USE_NPU
+#if USE_NPU || USE_HIP || USE_SAIL
 class GraphBatchTest : public GraphTest {
 protected:
   void SetUp() override {
@@ -284,15 +286,17 @@ int main(int argc, char *argv[]) {
   }
   if (FLAGS_decode_graph) {
     if (!DecodeGraph::supported()) {
-      std::fprintf(stderr, "--decode_graph=true requires an NPU build\n");
+      std::fprintf(stderr, "--decode_graph=true requires an NPU, ROCm or SAIL build\n");
       return 2;
     }
+#if USE_NPU
     // TorchNPU capture requires queue mode. Configure it before NPU startup;
     // only the explicit command-line flag selects the graph execution path.
     if (setenv("TASK_QUEUE_ENABLE", "1", 1) != 0) {
       std::perror("Cannot configure TASK_QUEUE_ENABLE for NPU graph");
       return 2;
     }
+#endif
   }
   std::fprintf(stderr, "Qwen3 mode: prefill=eager, decode=%s\n",
                FLAGS_decode_graph ? "graph" : "static-eager");

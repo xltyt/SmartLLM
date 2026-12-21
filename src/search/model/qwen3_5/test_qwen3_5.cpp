@@ -444,6 +444,7 @@ protected:
       param.value().normal_(0, 0.15);
       params[param.key()].copy_(param.value());
     }
+    cached.prepare_fused_weights();
   }
 };
 
@@ -522,6 +523,7 @@ static std::shared_ptr<Qwen35ForCausalLM> InitModel(const std::string& dir, torc
     );
   load_module_from_safetensors_dir(*model, dir);
   model->eval();
+  model->prepare_fused_weights();
   if (!kv_cache && device.is_cpu()) {
     cached_model = model;
   }
@@ -628,7 +630,7 @@ static torch::Device runner_device() {
     npu_initialized = true;
   }
   device = torch::Device(device_name);
-#elif USE_SAIL
+#elif USE_SAIL || USE_HIP
   device = torch::Device(torch::kCUDA, 0);
 #endif
   return device;

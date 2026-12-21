@@ -76,10 +76,17 @@ ifneq ($(SAIL_MODE),)
     endif
   endif
   TORCH_CXX11_ABI ?= 1
+  SAIL_CUDA_HOME ?= $(if $(CUDA_HOME),$(CUDA_HOME),/usr/local/PPU_SDK/CUDA_SDK)
+  SAIL_NVCC ?= $(SAIL_CUDA_HOME)/bin/nvcc
+  TORCH_INCLUDE = -I$(SAIL_CUDA_HOME)/include
+  QWEN35_GPU_OBJ := $(OBJS_DIR)/model/qwen3_5/qwen35_rms.o
   TORCH_LIB = -Wl,--no-as-needed -ltorch_cuda -lc10_cuda -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
-  TORCH_LIB += -Wl,-rpath,$(TORCH_ROOT)/lib
+  TORCH_LIB += -L$(SAIL_CUDA_HOME)/lib64 -lcudart -Wl,-rpath,$(SAIL_CUDA_HOME)/lib64 -Wl,-rpath,$(TORCH_ROOT)/lib
 else ifeq ($(MODE),hip)
   ROCM_HOME ?= $(if $(ROCM_PATH),$(ROCM_PATH),/opt/rocm)
+  HIPCC ?= $(ROCM_HOME)/bin/hipcc
+  HIP_ARCH_FLAGS ?= $(addprefix --offload-arch=,$(subst ;, ,$(PYTORCH_ROCM_ARCH)))
+  QWEN35_GPU_OBJ := $(OBJS_DIR)/model/qwen3_5/qwen35_rms.o
   TORCH_ROOT ?= $(THIRD_DIR)/torch/hip
   TORCH_CXX11_ABI ?= 1
   TORCH_INCLUDE = -I$(ROCM_HOME)/include
@@ -224,7 +231,7 @@ SOURCES += \
   flags.cpp \
   main.cpp
 OBJS := $(addprefix $(OBJS_DIR)/,$(patsubst %.cpp,%.o,$(SOURCES)))
-OBJS := $(patsubst %.c,%.o,$(OBJS))
+OBJS := $(patsubst %.c,%.o,$(OBJS)) $(QWEN35_GPU_OBJ)
 
 OBJS_PB := \
     $(OBJS_DIR)/search.pb.o
@@ -395,6 +402,17 @@ $(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) : \
 
 # Use the Protobuf headers matching the project's protoc and brpc before Torch's copy.
 $(OBJS_DIR)/search.pb.o $(OBJS_DIR)/main.o: INCLUDES := -I$(THIRD_DIR)/include/ $(INCLUDES)
+
+ifneq ($(QWEN35_GPU_OBJ),)
+$(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME): $(QWEN35_GPU_OBJ)
+$(QWEN35_GPU_OBJ): model/qwen3_5/qwen35_rms.cu model/qwen3_5/qwen3_5_utils.h
+	@mkdir -p $(@D)
+ifeq ($(MODE),hip)
+	$(HIPCC) -x hip $(HIP_ARCH_FLAGS) $(filter-out -fopenmp,$(CXXFLAGS)) $(INCLUDES) -c $< -o $@
+else
+	$(SAIL_NVCC) -std=$(CXX_STANDARD) -O2 -arch=sm_80 -Xcompiler -fPIC $(filter -D%,$(CXXFLAGS)) -I$(SAIL_CUDA_HOME)/include/cccl $(INCLUDES) -c $< -o $@
+endif
+endif
 
 $(OBJS_DIR)/search.pb.o: proto/search.proto
 	$(THIRD_HOST_DIR)/bin/protoc --cpp_out=$(OBJS_DIR) --proto_path=$(CURRENT_DIR)/proto $(CURRENT_DIR)/proto/search.proto

@@ -14,7 +14,7 @@
 #include <torch/script.h>
 #include <glog/logging.h>
 #include <nlohmann/json.hpp>
-#if USE_GPU || USE_SAIL
+#if USE_GPU || USE_SAIL || USE_HIP
 #include <torch/cuda.h>
 #endif
 #if USE_NPU
@@ -33,7 +33,7 @@
 #include <limits>
 #include <sstream>
 
-DEFINE_bool(decode_graph, false, "Use NPU graph for single-token decode; prefill remains eager");
+DEFINE_bool(decode_graph, false, "Use NPU, ROCm or SAIL graph for single-token decode; prefill remains eager");
 DEFINE_string(tp_devices, "", "Two NPU IDs for threaded Runner tests, e.g. 0,1");
 DEFINE_string(tp_model_path, "/data/Qwen3-0.6B", "Checkpoint for threaded Runner tests");
 DEFINE_string(dtype, "fp32", "Computation dtype for Runner/MLP TP tests: fp32 or bf16");
@@ -76,7 +76,7 @@ float binary_ulp(float x) {
 }  // namespace
 
 inline void sync_device() {
-#if USE_GPU || USE_SAIL
+#if USE_GPU || USE_SAIL || USE_HIP
   torch::cuda::synchronize();
 #elif USE_NPU
   torch::npu::synchronize();
@@ -103,7 +103,7 @@ class RunnerTest : public ::testing::Test {
     LOG(INFO) << "Init NPU...";
     device = prepare_test_npu();
     LOG(INFO) << "Init NPU Finished";
-#elif USE_GPU || USE_SAIL
+#elif USE_GPU || USE_SAIL || USE_HIP
     device = torch::Device(torch::kCUDA);
 #else
     device = torch::Device(torch::kCPU);
@@ -397,6 +397,8 @@ class RunnerBatchTest : public ::testing::Test {
   static void SetUpTestSuite() {
 #if USE_NPU
     device = prepare_test_npu();
+#elif USE_HIP || USE_SAIL
+    device = torch::Device(torch::kCUDA, 0);
 #endif
   }
 
@@ -705,15 +707,17 @@ int main(int argc, char *argv[]) {
   }
   if (FLAGS_decode_graph) {
     if (!DecodeGraph::supported()) {
-      std::fprintf(stderr, "--decode_graph=true requires an NPU build\n");
+      std::fprintf(stderr, "--decode_graph=true requires an NPU, ROCm or SAIL build\n");
       return 2;
     }
+#if USE_NPU
     // TorchNPU capture requires queue mode. Configure it before NPU startup;
     // only the explicit command-line flag selects the graph execution path.
     if (setenv("TASK_QUEUE_ENABLE", "1", 1) != 0) {
       std::perror("Cannot configure TASK_QUEUE_ENABLE for NPU graph");
       return 2;
     }
+#endif
   }
   std::fprintf(stderr, "Qwen3 mode: prefill=eager, decode=%s\n",
                FLAGS_decode_graph ? "graph" : "static-eager");

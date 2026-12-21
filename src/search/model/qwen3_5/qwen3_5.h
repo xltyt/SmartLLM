@@ -11,9 +11,13 @@
 class Qwen35RMSNorm : public torch::nn::Module {
 public:
   Qwen35RMSNorm(int hidden_size, float eps, torch::TensorOptions tensor_options);
-  torch::Tensor forward(const torch::Tensor& x);
+  // 传入 residual 时融合残差加法，并返回归一化前的和给下一层。
+  torch::Tensor forward(const torch::Tensor& x, torch::Tensor* residual = nullptr);
 
 private:
+#if USE_NPU
+  torch::Tensor _scale;
+#endif
   torch::Tensor _weight;
   float _eps;
 };
@@ -74,6 +78,7 @@ private:
 
 class Qwen35Attention : public torch::nn::Module {
 public:
+  void prepare_fused_weights();
   Qwen35Attention(
     int hidden_size,
     int num_heads,
@@ -98,6 +103,7 @@ private:
   int _kv_cache_idx;
   int _head_dim;
   int _num_key_value_groups;
+  torch::Tensor _qkv_weight;
   torch::nn::Linear q_proj{nullptr};
   torch::nn::Linear k_proj{nullptr};
   torch::nn::Linear v_proj{nullptr};
@@ -109,9 +115,11 @@ private:
 class Qwen35MLP : public torch::nn::Module {
 public:
   Qwen35MLP(int hidden_size, int intermediate_size, torch::TensorOptions tensor_options);
+  void prepare_fused_weights();
   torch::Tensor forward(const torch::Tensor& x);
 
 private:
+  torch::Tensor _gate_up_weight;
   torch::nn::Linear gate_proj{nullptr};
   torch::nn::Linear up_proj{nullptr};
   torch::nn::Linear down_proj{nullptr};
@@ -150,7 +158,8 @@ public:
     int start_pos = 0,
     torch::Tensor* conv_state = nullptr,
     torch::Tensor* recurrent_state = nullptr,
-    const DecodeContext* decode_context = nullptr
+    const DecodeContext* decode_context = nullptr,
+    torch::Tensor* residual = nullptr
     );
 
   std::shared_ptr<Qwen35RMSNorm> input_layernorm{nullptr};
@@ -291,7 +300,7 @@ public:
   torch::Tensor forward_static_decode(const torch::Tensor&, const DecodeContext&) override;
   torch::Device device() const override { return lm_head->weight.device(); }
   void tie_weights() override;
-  void prepare_fused_weights() override {}
+  void prepare_fused_weights() override;
 
   std::shared_ptr<Qwen35Model> model{nullptr};
   torch::nn::Linear lm_head{nullptr};

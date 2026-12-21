@@ -77,8 +77,8 @@ void Runner::initialize(
   _return_output = !return_token_ids || !tp || tp->getRank() == 0;
   _max_batch_size = max_batch_size;
   TORCH_CHECK(max_seq_len > 0, "Runner max sequence length must be positive");
-  TORCH_CHECK(!decode_graph || (DecodeGraph::supported() && device.is_privateuseone()),
-              "Decode graph requires an NPU build and device");
+  TORCH_CHECK(!decode_graph || DecodeGraph::supports_device(device),
+              "Decode graph requires an NPU, ROCm or SAIL build and matching device");
   std::ifstream config_file(model_path + "/config.json");
   TORCH_CHECK(config_file.is_open(), "Cannot open model config: ", model_path, "/config.json");
   auto config = nlohmann::json::parse(config_file);
@@ -89,7 +89,6 @@ void Runner::initialize(
   const auto& text = qwen35 ? config.at("text_config") : config;
   int kv_layers = text.at("num_hidden_layers").get<int>();
   if (qwen35) {
-    TORCH_CHECK(!decode_graph, "Qwen3.5 requires decode_graph=false");
     const auto& types = text.at("layer_types");
     TORCH_CHECK(types.is_array() && kv_layers > 0 && types.size() == static_cast<size_t>(kv_layers), "Invalid Qwen3.5 layer_types");
     // GDN 的两种状态由 Model 管理，只有 full_attention 使用 KVCache。
