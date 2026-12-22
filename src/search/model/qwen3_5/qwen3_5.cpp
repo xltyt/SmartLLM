@@ -42,6 +42,15 @@ Qwen35RMSNormGated::Qwen35RMSNormGated(int hidden_size, float eps, torch::Tensor
 }
 
 torch::Tensor Qwen35RMSNormGated::forward(const torch::Tensor& x, const torch::Tensor& gate) {
+#if USE_SAIL
+  if (x.is_cuda() && x.dim() == 4 && x.size(-1) == 128 && x.is_contiguous() &&
+      x.numel() > 0 && x.size(0) <= 65535 && x.size(1) <= 65535 &&
+      (x.scalar_type() == torch::kBFloat16 || x.scalar_type() == torch::kHalf) &&
+      gate.sizes() == x.sizes() && gate.stride(-1) == 1 && gate.device() == x.device() &&
+      gate.scalar_type() == x.scalar_type() && _weight.scalar_type() == x.scalar_type()) {
+    return gpu_rms_norm_gated(x, gate, _weight, _eps);
+  }
+#endif
   auto x_f32 = x.to(torch::kFloat32);
   auto normed = x_f32 * torch::rsqrt(x_f32.pow(2).mean(-1, true) + _eps);
   auto scaled = _weight * normed.to(x.scalar_type());

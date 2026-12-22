@@ -11,6 +11,11 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
                            float eps, torch::Tensor* residual = nullptr);
 #endif
 
+#if USE_SAIL
+torch::Tensor gpu_rms_norm_gated(const torch::Tensor& x, const torch::Tensor& gate,
+                                 const torch::Tensor& weight, float eps);
+#endif
+
 #if USE_HIP_AITER_GDN
 bool aiter_gdn_supported(const torch::Tensor& q);
 #endif

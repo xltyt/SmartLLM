@@ -73,3 +73,52 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
   if (residual) *residual = sum;
   return output;
 }
+
+#if USE_SAIL
+// 每个 warp 处理一个 128 维的 V 头。Z 是 QKVZ 的切片，跨 token 保留原始步长。
+template <typename T>
+static __global__ void qwen35_rms_gated_kernel(
+    const T* x, const T* gate, const T* weight, T* out, float eps,
+    int64_t batch_stride, int64_t token_stride, int64_t head_stride) {
+  const int col = threadIdx.x * 4;
+  const int64_t row = (int64_t(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+  const int64_t base = row * 128 + col;
+  const int64_t z_base = blockIdx.z * batch_stride + blockIdx.y * token_stride + blockIdx.x * head_stride + col;
+  float v[4], sum = 0;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[i] = float(x[base + i]);
+    sum += v[i] * v[i];
+  }
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xffffffff, sum, offset);
+  }
+  const float inv_rms = rsqrtf(__shfl_sync(0xffffffff, sum, 0) / 128.f + eps);
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    // 对齐原路径的两次舍入。GDN 直接乘 weight，不加 1。
+    const T normed = static_cast<T>(v[i] * inv_rms);
+    const T scaled = static_cast<T>(float(normed) * float(weight[col + i]));
+    const float z = float(gate[z_base + i]);
+    out[base + i] = static_cast<T>(float(scaled) * (z / (1.f + expf(-z))));
+  }
+}
+
+torch::Tensor gpu_rms_norm_gated(const torch::Tensor& x, const torch::Tensor& gate,
+                                 const torch::Tensor& weight, float eps) {
+  TORCH_CHECK(weight.numel() == 128 && weight.is_contiguous() && weight.device() == x.device(),
+              "Invalid Qwen3.5 RMSNormGated weight");
+  const c10::DeviceGuard guard(x.device());
+  auto output = torch::empty_like(x);
+  const dim3 grid(x.size(2), x.size(1), x.size(0));
+  auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "qwen35_rms_norm_gated", [&] {
+    qwen35_rms_gated_kernel<scalar_t><<<grid, 32, 0, stream>>>(
+      x.data_ptr<scalar_t>(), gate.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(),
+      output.data_ptr<scalar_t>(), eps, gate.stride(0), gate.stride(1), gate.stride(2));
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return output;
+}
+#endif
