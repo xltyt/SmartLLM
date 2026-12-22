@@ -94,3 +94,6 @@
 [submodule "src/3rd_party/pla/sail"]
 	path = src/3rd_party/pla/sail
 	url = https://github.com/t-head/pla.git
+[submodule "src/3rd_party/torch/hip"]
+	path = src/3rd_party/torch/hip/pkg
+	url = https://github.com/pytorch/pytorch.git

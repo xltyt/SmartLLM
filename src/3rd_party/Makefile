@@ -46,7 +46,12 @@ ifneq ($(filter sail ppu,$(MODE)),)
 endif
 ifneq ($(filter hip,$(MODE)),)
 ifndef TORCH_ROOT
-	@if [ ! -f ../../$(PLATFORM)/local/torch/hip/lib/libtorch_hip.so ]; then cd torch && MODE=hip PLATFORM=$(PLATFORM) bash build.sh; fi
+	@if [ ! -s ../../$(PLATFORM)/local/torch/hip/2.16/lib/libtorch_hip.a ]; then cd torch/hip && PLATFORM=$(PLATFORM) bash build.sh; fi
+endif
+ifndef FA_LIB
+ifneq ($(if $(TORCH_ROOT),$(wildcard $(TORCH_ROOT)/lib/libtorch_hip.a),local),)
+	@if [ ! -s ../../$(PLATFORM)/local/flash-attention/hip/2.16/lib/libfa2_hip.a ]; then cd flash-attention/hip && PLATFORM=$(PLATFORM) bash build.sh; fi
+endif
 endif
 endif
 ifneq ($(filter npu,$(MODE)),)

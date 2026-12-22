@@ -90,11 +90,23 @@ ifneq ($(SAIL_MODE),)
 else ifeq ($(MODE),hip)
   ROCM_HOME ?= $(if $(ROCM_PATH),$(ROCM_PATH),/opt/rocm)
   HIPCC ?= $(ROCM_HOME)/bin/hipcc
+  # 仅显式指定外部动态 LibTorch 时沿用 wheel 路径。
+  HIP_STATIC := $(if $(TORCH_ROOT),$(wildcard $(TORCH_ROOT)/lib/libtorch_hip.a),local)
+  ifneq ($(HIP_STATIC),)
+    PYTORCH_ROCM_ARCH ?= gfx950
+    OBJS_DIR := $(OBJS_DIR)-static-2.16-$(subst ;,-,$(PYTORCH_ROCM_ARCH))
+  endif
   HIP_ARCH_FLAGS ?= $(addprefix --offload-arch=,$(subst ;, ,$(PYTORCH_ROCM_ARCH)))
   QWEN35_GPU_OBJ := $(OBJS_DIR)/model/qwen3_5/qwen35_rms.o
-  TORCH_ROOT ?= $(THIRD_DIR)/torch/hip
+  TORCH_ROOT ?= $(THIRD_DIR)/torch/hip/2.16
   PYTHON ?= python3
-  AITER_GDN_DIR := $(abspath $(TORCH_ROOT)/../aiter/ops/triton/_triton_kernels/gated_delta_net/decode)
+  ifneq ($(HIP_STATIC),)
+    # 静态 LibTorch 与构建时使用的 AITER 不再位于同一个 site-packages。
+    AITER_ROOT ?= $(shell $(PYTHON) -c 'import importlib.util as u; s=u.find_spec("aiter"); print(s.submodule_search_locations[0] if s and s.submodule_search_locations else "")')
+  else
+    AITER_ROOT ?= $(abspath $(TORCH_ROOT)/../aiter)
+  endif
+  AITER_GDN_DIR := $(AITER_ROOT)/ops/triton/_triton_kernels/gated_delta_net/decode
   AITER_GDN_SOURCES := $(addprefix $(AITER_GDN_DIR)/,fused_recurrent.py fused_sigmoid_gating_recurrent.py)
   HIP_AITER_GDN ?= $(if $(and $(filter gfx950,$(PYTORCH_ROCM_ARCH)),$(filter 2,$(words $(wildcard $(AITER_GDN_SOURCES))))),1,0)
   ifeq ($(HIP_AITER_GDN),1)
@@ -102,8 +114,30 @@ else ifeq ($(MODE),hip)
   endif
   TORCH_CXX11_ABI ?= 1
   TORCH_INCLUDE = -I$(ROCM_HOME)/include
-  TORCH_LIB = -Wl,--no-as-needed -ltorch_hip -lc10_hip -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
-  TORCH_LIB += -L$(ROCM_HOME)/lib -lamdhip64 -Wl,-rpath,$(ROCM_HOME)/lib -Wl,-rpath,$(TORCH_ROOT)/lib
+  ifneq ($(HIP_STATIC),)
+    FA_LIB ?= $(THIRD_DIR)/flash-attention/hip/2.16/lib/libfa2_hip.a
+    CFLAGS += -DUSE_QWEN35_FA=1 -DC10_USE_GLOG=
+    TORCH_LIB = -Wl,--start-group $(FA_LIB)
+    TORCH_LIB += -Wl,--whole-archive $(addprefix $(TORCH_ROOT)/lib/lib,torch.a torch_cpu.a torch_hip.a c10_hip.a) -Wl,--no-whole-archive
+    TORCH_LIB += $(addprefix $(TORCH_ROOT)/lib/lib,c10.a cpuinfo.a)
+    TORCH_LIB += $(wildcard $(addprefix $(TORCH_ROOT)/lib/lib,Caffe2_perfkernels_*.a caffe2_protos.a sleef.a fmt.a clog.a pthreadpool.a))
+    TORCH_LIB += $(addprefix $(TORCH_ROOT)/lib/lib,onnx.a onnx_proto.a protobuf.a) -Wl,--end-group
+    TORCH_LIB += -L$(ROCM_HOME)/lib -Wl,-rpath,$(ROCM_HOME)/lib -lamdhip64 -lMIOpen -lhiprtc -lroctx64
+    TORCH_LIB += -lhipblas -lrocblas -lhipfft -lhiprand -lhipsparse -lhipsolver -lhipblaslt -lrocsolver
+    TORCH_LIB += $(if $(wildcard $(ROCM_HOME)/lib/libhipsparselt.so),-lhipsparselt) -lnuma
+    ifneq ($(wildcard $(ROCM_HOME)/lib/llvm/lib/libomp.so),)
+      TORCH_LIB += -L$(ROCM_HOME)/lib/llvm/lib -Wl,-rpath,$(ROCM_HOME)/lib/llvm/lib -lomp
+    endif
+    ifneq ($(wildcard $(ROCM_HOME)/lib/host-math/lib/librocm-openblas.so),)
+      TORCH_LIB += -L$(ROCM_HOME)/lib/host-math/lib -Wl,-rpath,$(ROCM_HOME)/lib/host-math/lib -lrocm-openblas
+    else
+      TORCH_LIB += -lopenblas
+    endif
+    HIP_ARCHIVES := $(filter %.a,$(TORCH_LIB))
+  else
+    TORCH_LIB = -Wl,--no-as-needed -ltorch_hip -lc10_hip -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
+    TORCH_LIB += -L$(ROCM_HOME)/lib -lamdhip64 -Wl,-rpath,$(ROCM_HOME)/lib -Wl,-rpath,$(TORCH_ROOT)/lib
+  endif
 else ifeq ($(MODE),gpu)
   TORCH_ROOT = $(THIRD_DIR)/torch/gpu/$(CUDA_VERSION)
   TORCH_LIB = -Wl,--no-as-needed -ltorch_cuda -lc10_cuda -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
@@ -124,7 +158,7 @@ else
 endif
 
 # Use the compiled FlashAttention extension matching the active LibTorch.
-ifeq ($(MODE),hip)
+ifeq ($(MODE)$(HIP_STATIC),hip)
   FA_SITE := $(abspath $(TORCH_ROOT)/..)
   FA_PKG := $(CURRENT_DIR)/../3rd_party/flash-attention/pkg
   FA_LIB ?= $(firstword $(wildcard $(FA_PKG)/flash_attn_2_cuda*.so $(FA_SITE)/flash_attn_2_cuda*.so))
@@ -190,7 +224,7 @@ BASE_LIBS += \
   -ldl \
   -lpthread
 
-ifneq ($(SAIL_MODE),)
+ifneq ($(SAIL_MODE)$(HIP_STATIC),)
   # Keep brpc on the project protobuf and protoc. Torch archives use absolute paths.
   BASE_LIBS := $(filter-out -L$(TORCH_ROOT)/lib,$(BASE_LIBS))
 endif
@@ -333,6 +367,8 @@ ifneq ($(SAIL_MODE),)
   TEST_TOKEN_MODULE_NAME=test_token_sail
 else ifeq ($(MODE),hip)
   TEST_LAYERS_MODULE_NAME=test_layers_hip
+  TEST_MODEL_UTILS_MODULE_NAME=test_module_utils_hip
+  TEST_TOKEN_MODULE_NAME=test_token_hip
   TEST_MODEL_QWEN3_MODULE_NAME=test_model_qwen3_hip
   TEST_MODEL_QWEN3_5_MODULE_NAME=test_model_qwen3_5_hip
   TEST_GDN_MODULE_NAME=test_gdn_hip
@@ -351,6 +387,23 @@ test: \
 	$(TEST_DIR)/$(TEST_KV_CACHE_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_TOKEN_MODULE_NAME)
+
+ifneq ($(HIP_STATIC),)
+  HIP_TESTS := $(addprefix $(TEST_DIR)/,test_layers_hip test_module_utils_hip test_model_qwen3_hip \
+               test_model_qwen3_5_hip test_gdn_hip test_runner_hip test_kv_cache_hip test_graph_hip test_token_hip)
+  $(BINS) $(HIP_TESTS): .EXTRA_PREREQS := $(wildcard $(HIP_ARCHIVES))
+  $(OBJS_DIR)/search.pb.o: | prep
+  $(OBJS_DIR)/main.o: $(OBJS_DIR)/search.pb.o
+.PHONY: check-hip
+check-hip: all
+	@set -e; for bin in $(BINS) $(HIP_TESTS); do \
+	  deps=$$(ldd "$$bin") || exit 1; \
+	  if echo "$$deps" | grep -E 'not found|lib(torch|c10|python|fa2_hip|caffe2_nvrtc)[^/ ]*\.so|flash_attn[^/ ]*\.so' || grep -aqF libcaffe2_nvrtc.so "$$bin"; then \
+	    echo "Unexpected runtime dependencies in $$bin" >&2; exit 1; \
+	  fi; \
+	  echo "Checked $$bin"; \
+	done
+endif
 
 ifneq ($(SAIL_MODE),)
   # GNU Make 4.3+ tracks the archives without adding them to $^ a second time.

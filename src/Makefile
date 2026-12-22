@@ -25,7 +25,7 @@ ifeq ($(PLATFORM),amd64)
   else ifneq ($(shell command -v nvidia-smi || command -v nvcc)$(wildcard $(CUDA_HOME)/bin/nvcc $(CUDA_HOME)/include/cuda_runtime.h /usr/local/cuda/bin/nvcc),)
     AVAILABLE += gpu
   endif
-  ifneq ($(shell command -v amd-smi || command -v hipcc)$(wildcard $(ROCM_HOME)/bin/hipcc $(ROCM_HOME)/include/hip/hip_runtime.h $(TORCH_ROOT)/lib/libtorch_hip.so),)
+  ifneq ($(shell command -v amd-smi || command -v hipcc)$(wildcard $(ROCM_HOME)/bin/hipcc $(ROCM_HOME)/include/hip/hip_runtime.h $(TORCH_ROOT)/lib/libtorch_hip.so $(TORCH_ROOT)/lib/libtorch_hip.a),)
     AVAILABLE += hip
   endif
 else ifneq ($(filter aarch64 arm64,$(ARCH)),)
@@ -39,12 +39,16 @@ ifeq ($(MODE),auto)
   BUILD_MODES := $(AVAILABLE)
 else ifneq ($(filter sail ppu,$(MODE)),)
   BUILD_MODES := sail
+else ifeq ($(MODE),hip)
+  BUILD_MODES := hip
 else
   BUILD_MODES := $(or $(filter $(MODE),$(AVAILABLE)),cpu)
 endif
 
 ifneq ($(filter sail ppu,$(BUILD_MODES)),)
   override CPU_COUNT := 4
+else ifneq ($(filter hip,$(BUILD_MODES)),)
+  override CPU_COUNT := 64
 endif
 
 prep:

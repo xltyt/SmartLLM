@@ -8,6 +8,19 @@ export PATH="$PPU_SDK/bin:$PATH"
 make -C src MODE=ppu
 make -C src/search MODE=sail check-sail
 
+## AMD HIP
+HIP 独立使用 `src/3rd_party/torch/hip/pkg` 中的 PyTorch 2.16.0a0（`df21fc2d1ee`），与 MI355X 测试环境的动态版使用同一源码提交。其他后端保留各自的 Torch 版本。LibTorch 和 FlashAttention 2（CK，head_dim=256）从源码静态链接，运行时仍需 ROCm 和系统数学库。构建需要 ROCm 开发工具、CMake 3.27+、Ninja、Python 3.11+ 和 OpenBLAS 开发包。
+
+```bash
+git submodule update --init --recursive src/3rd_party/torch/hip/pkg
+export ROCM_HOME=/opt/rocm
+export PYTORCH_ROCM_ARCH=gfx950
+make -C src MODE=hip
+make -C src/search MODE=hip check-hip
+```
+
+HIP 构建并发固定为 64。要复现下方的 AITER GDN 性能，构建时的 Python 环境需要能导入 AITER 和 Triton。显式指定外部动态 `TORCH_ROOT` 时沿用原来的动态链接方式。
+
 ## Current
 make -C src 
 
@@ -114,15 +127,21 @@ make -C src
 | 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + Graph + continuous batching + TP=1 | 1 | 10.3.0a20261111 | 3/10 | 67.14 | 16.31 | 7626.1 | 61.33 | 61.0 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + FlashAttention 2 + Graph + continuous batching + TP=1 | 1 | 10.3.0a20261111 | 3/10 | 65.03 | 15.73 | 7873.0 | 63.57 | 63.2 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + FlashAttention 2 + GDN QKVZ + Graph + continuous batching + TP=1 | 1 | 10.3.0a20261111 | 3/10 | 63.55 | 15.76 | 8056.0 | 63.46 | 63.1 |
+| 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + LibTorch 2.10 与 FlashAttention 2 静态链接 + GDN QKVZ + Graph + continuous batching + TP=1 | 1 | 10.3.0a20261111 | 3/10 | 65.46 | 16.88 | 7821.9 | 59.24 | 59.0 |
+| 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + LibTorch 2.16.0a0 与 FlashAttention 2 静态链接 + GDN QKVZ + Graph + continuous batching + TP=1 | 1 | 10.3.0a20261111 | 3/10 | 63.62 | 15.60 | 8047.8 | 64.12 | 63.6 |
 | 2026-12-21 | Qwen3.8-27B | vLLM 0.34.1rc1.dev0 (1a71c5098) | ROCm Attention + Triton/FLA + Graph + continuous batching + TP=1 | 1 | 10.3.0a20261111 | 3/10 | 58.97 | 13.01 | 8682.8 | 76.87 | 76.4 |
 | 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + Graph + continuous batching + TP=1 | 4 | 10.3.0a20261111 | 3/10 | 5232.72 | 25.36 | 97.8 | 39.43 | 113.7 |
 | 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + Graph + continuous batching + TP=1 | 4 | 10.3.0a20261111 | 3/10 | 211.03 | 19.59 | 2426.2 | 51.03 | 200.3 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + FlashAttention 2 + Graph + continuous batching + TP=1 | 4 | 10.3.0a20261111 | 3/10 | 204.81 | 18.69 | 2499.9 | 53.51 | 209.9 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + FlashAttention 2 + GDN QKVZ + Graph + continuous batching + TP=1 | 4 | 10.3.0a20261111 | 3/10 | 207.57 | 19.05 | 2466.7 | 52.51 | 206.5 |
+| 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + LibTorch 2.10 与 FlashAttention 2 静态链接 + GDN QKVZ + Graph + continuous batching + TP=1 | 4 | 10.3.0a20261111 | 3/10 | 206.73 | 20.45 | 2476.6 | 48.91 | 192.2 |
+| 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + LibTorch 2.16.0a0 与 FlashAttention 2 静态链接 + GDN QKVZ + Graph + continuous batching + TP=1 | 4 | 10.3.0a20261111 | 3/10 | 200.23 | 19.02 | 2557.1 | 52.58 | 205.9 |
 | 2026-12-21 | Qwen3.8-27B | vLLM 0.34.1rc1.dev0 (1a71c5098) | ROCm Attention + Triton/FLA + Graph + continuous batching + TP=1 | 4 | 10.3.0a20261111 | 3/10 | 171.27 | 13.83 | 2989.5 | 72.30 | 282.6 |
 | 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + Graph + continuous batching + TP=1 | 8 | 10.3.0a20261111 | 3/10 | 5235.69 | 30.25 | 97.8 | 33.06 | 198.8 |
 | 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + Graph + continuous batching + TP=1 | 8 | 10.3.0a20261111 | 3/10 | 340.99 | 23.81 | 1501.5 | 42.00 | 327.5 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + FlashAttention 2 + Graph + continuous batching + TP=1 | 8 | 10.3.0a20261111 | 3/10 | 335.01 | 20.87 | 1528.3 | 47.91 | 372.3 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + FlashAttention 2 + GDN QKVZ + Graph + continuous batching + TP=1 | 8 | 10.3.0a20261111 | 3/10 | 329.99 | 20.54 | 1551.6 | 48.69 | 371.3 |
+| 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + LibTorch 2.10 与 FlashAttention 2 静态链接 + GDN QKVZ + Graph + continuous batching + TP=1 | 8 | 10.3.0a20261111 | 3/10 | 329.19 | 20.51 | 1555.3 | 48.76 | 378.8 |
+| 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + AITER GDN + LibTorch 2.16.0a0 与 FlashAttention 2 静态链接 + GDN QKVZ + Graph + continuous batching + TP=1 | 8 | 10.3.0a20261111 | 3/10 | 319.56 | 20.48 | 1602.2 | 48.84 | 379.2 |
 | 2026-12-21 | Qwen3.8-27B | vLLM 0.34.1rc1.dev0 (1a71c5098) | ROCm Attention + Triton/FLA + Graph + continuous batching + TP=1 | 8 | 10.3.0a20261111 | 3/10 | 259.86 | 15.43 | 1970.3 | 64.81 | 503.0 |
 
