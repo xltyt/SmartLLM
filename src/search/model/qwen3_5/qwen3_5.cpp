@@ -49,7 +49,7 @@ Qwen35RMSNormGated::Qwen35RMSNormGated(int hidden_size, float eps, torch::Tensor
 }
 
 torch::Tensor Qwen35RMSNormGated::forward(const torch::Tensor& x, const torch::Tensor& gate) {
-#if USE_SAIL
+#if USE_HIP || USE_SAIL
   if (x.is_cuda() && x.dim() == 4 && x.size(-1) == 128 && x.is_contiguous() &&
       x.numel() > 0 && x.size(0) <= 65535 && x.size(1) <= 65535 &&
       (x.scalar_type() == torch::kBFloat16 || x.scalar_type() == torch::kHalf) &&
