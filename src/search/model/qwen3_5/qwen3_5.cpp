@@ -548,7 +548,7 @@ torch::Tensor Qwen35MLP::forward(const torch::Tensor& x) {
     // return down_proj->forward(torch::silu(gate_up[0]) * gate_up[1]);
     // auto packed = torch::linear(x, _gate_up_weight);
     auto packed = qwen35_linear(x, _gate_up_weight);
-#if USE_SAIL
+#if USE_HIP || USE_SAIL
     // 每行的 Gate 和 Up 各按 8 个元素一组处理，grid.y 对应 token 数。
     if (packed.is_cuda() && packed.is_contiguous() && packed.numel() > 0 && packed.size(-1) % 16 == 0 &&
         packed.numel() / packed.size(-1) <= 65535 &&

@@ -268,7 +268,6 @@ torch::Tensor gpu_rms_norm_gated(const torch::Tensor& x, const torch::Tensor& ga
   return output;
 }
 
-#if USE_SAIL
 // 每行按 [gate, up] 排列，每个线程读写 8 个相邻的 BF16 / FP16 元素。
 template <typename T>
 struct alignas(16) SiluVec {
@@ -300,16 +299,25 @@ torch::Tensor gpu_silu_and_mul(const torch::Tensor& gate_up) {
   auto output = torch::empty(shape, gate_up.options());
   const int width = shape.back() / 8;
   const dim3 grid((width + 127) / 128, gate_up.numel() / gate_up.size(-1));
+#if USE_HIP
+  auto stream = c10::hip::getCurrentHIPStream(gate_up.get_device()).stream();
+#else
   auto stream = c10::cuda::getCurrentCUDAStream(gate_up.get_device()).stream();
+#endif
   AT_DISPATCH_REDUCED_FLOATING_TYPES(gate_up.scalar_type(), "qwen35_silu_and_mul", [&] {
     qwen35_silu_and_mul_kernel<scalar_t><<<grid, 128, 0, stream>>>(
       reinterpret_cast<const SiluVec<scalar_t>*>(gate_up.data_ptr<scalar_t>()),
       reinterpret_cast<SiluVec<scalar_t>*>(output.data_ptr<scalar_t>()), width);
   });
+#if USE_HIP && defined(C10_HIP_KERNEL_LAUNCH_CHECK)
+  C10_HIP_KERNEL_LAUNCH_CHECK();
+#else
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
   return output;
 }
 
+#if USE_SAIL
 // 一个线程沿时间轴滑动一个通道。只有首块读写历史，后续块从本次输入取前三项。
 template <typename T, int Tile>
 static __global__ void qwen35_causal_conv1d_kernel(
