@@ -338,7 +338,7 @@ TEST(Model, Qwen35ModelLayerAttn3Cache) {
     ASSERT_TRUE(check_close("cached_attn_weights", scores, ref_weights, 1e-5, 1e-5));
     start = end;
   }
-#if USE_SAIL
+#if USE_HIP || USE_SAIL
   // 复用第 3 层权重和位置，逐元素检查融合后的 Q、Gate 和实际写入的 K/V。
   const auto opts = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16);
   auto w = [&](const char* name) { return weights.at(name).toTensor().to(opts); };

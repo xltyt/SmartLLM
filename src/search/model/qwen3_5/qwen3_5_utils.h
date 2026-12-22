@@ -15,9 +15,7 @@ torch::Tensor gpu_silu_and_mul(const torch::Tensor& gate_up);
 std::vector<torch::Tensor> gpu_causal_conv1d_qkv(
   const torch::Tensor& x, const torch::Tensor& weight, torch::Tensor& state,
   int key_dim, const std::optional<torch::Tensor>& padding_mask);
-#endif
 
-#if USE_SAIL
 // 输入每行 [24 × (Q, Gate), 4 × K, 4 × V]，返回 Q 和原始 Gate，直接更新 KV。
 // 不支持的布局返回未定义的张量，不修改缓存。
 std::pair<torch::Tensor, torch::Tensor> gpu_qk_rmsnorm_rope_gate_cache(

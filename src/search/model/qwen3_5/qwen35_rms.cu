@@ -109,7 +109,6 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
   return output;
 }
 
-#if USE_SAIL
 // 27B：每个 block 处理一个 token 的一个头。Q 头顺便提取 Gate，K 头同时写入 V。
 template <typename T>
 static __global__ void qwen35_qk_rope_kernel(
@@ -178,7 +177,11 @@ std::pair<torch::Tensor, torch::Tensor> gpu_qk_rmsnorm_rope_gate_cache(
   const c10::DeviceGuard guard(qkv.device());
   auto query = torch::empty({batch, 24, seq, 256}, qkv.options());
   auto gate = torch::empty({batch, seq, 6144}, qkv.options());
+#if USE_HIP
+  auto stream = c10::hip::getCurrentHIPStream(qkv.get_device()).stream();
+#else
   auto stream = c10::cuda::getCurrentCUDAStream(qkv.get_device()).stream();
+#endif
   const dim3 grid(seq, 28, batch);
   AT_DISPATCH_REDUCED_FLOATING_TYPES(qkv.scalar_type(), "qwen35_qk_rope", [&] {
     qwen35_qk_rope_kernel<scalar_t><<<grid, 256, 0, stream>>>(
@@ -189,10 +192,13 @@ std::pair<torch::Tensor, torch::Tensor> gpu_qk_rmsnorm_rope_gate_cache(
       seq, cos.size(0) == 1, key.size(2), key.stride(1), query.data_ptr<scalar_t>(),
       gate.data_ptr<scalar_t>(), key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>());
   });
+#if USE_HIP && defined(C10_HIP_KERNEL_LAUNCH_CHECK)
+  C10_HIP_KERNEL_LAUNCH_CHECK();
+#else
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
   return {query, gate};
 }
-#endif
 
 // GDN RMSNormGated 融合前，以下 Torch 实现仍用于 Qwen35RMSNormGated::forward 的回退路径（4a2d19a）
 // auto x_f32 = x.to(torch::kFloat32);

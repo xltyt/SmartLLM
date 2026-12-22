@@ -462,7 +462,7 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
     auto qkv = qwen35_linear(hidden_states, _qkv_weight);
     const auto q_size = q_proj->weight.size(0);
     const auto k_size = k_proj->weight.size(0);
-#if USE_SAIL && USE_QWEN35_FA
+#if (USE_HIP || USE_SAIL) && USE_QWEN35_FA
     // 仅对 27B 的打包投影直接写 KV，其他布局继续走下方原实现。
     if (flash && _kv_cache && _head_dim == 256 && q_size == 12288 && k_size == 1024 &&
         start_pos >= 0 && (!decode_context || decode_context->positions.defined())) {
