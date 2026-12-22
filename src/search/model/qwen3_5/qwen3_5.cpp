@@ -193,8 +193,27 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   }
   // 保留 batch 和序列维度，避免展平跨行的 Z 切片时触发拷贝。
   z = z.view({batch_size, seq_len, -1, _head_v_dim});
-  auto b = in_proj_b->forward(hidden_states);
-  auto a = in_proj_a->forward(hidden_states);
+  // auto b = in_proj_b->forward(hidden_states);
+  // auto a = in_proj_a->forward(hidden_states);
+  torch::Tensor a, b;
+  if (_ab_weight.defined()) {
+    auto ab = torch::linear(hidden_states, _ab_weight);
+    const auto heads = in_proj_a->weight.size(0);
+    // PLA 和 AITER Decode 需要连续的 A/B。多行时一次转排，单行和 Prefill 只取视图。
+    if (seq_len == 1 && initial_state && !padding_mask) {
+      auto planes = ab.view({batch_size, 2, heads}).transpose(0, 1).contiguous();
+      a = planes[0].unsqueeze(1);
+      b = planes[1].unsqueeze(1);
+    }
+    else {
+      a = ab.narrow(-1, 0, heads);
+      b = ab.narrow(-1, heads, heads);
+    }
+  }
+  else {
+    b = in_proj_b->forward(hidden_states);
+    a = in_proj_a->forward(hidden_states);
+  }
 
   std::vector<torch::Tensor> qkv;
 #if USE_HIP || USE_SAIL
@@ -431,6 +450,11 @@ static torch::Tensor pack_projections(std::vector<torch::Tensor> weights) {
 void Qwen35GatedDeltaNet::prepare_fused_weights() {
   if (!_qkvz_weight.defined()) {
     _qkvz_weight = pack_projections({in_proj_qkv->weight, in_proj_z->weight});
+#if USE_HIP || USE_SAIL
+    if (in_proj_a->weight.is_cuda()) {
+      _ab_weight = pack_projections({in_proj_a->weight, in_proj_b->weight});
+    }
+#endif
   }
 }
 

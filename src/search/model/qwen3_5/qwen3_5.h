@@ -71,6 +71,7 @@ private:
   torch::nn::Linear in_proj_qkv{nullptr};
   torch::nn::Linear in_proj_z{nullptr};
   torch::Tensor _qkvz_weight;
+  torch::Tensor _ab_weight;
   torch::nn::Linear in_proj_b{nullptr};
   torch::nn::Linear in_proj_a{nullptr};
   torch::nn::Conv1d conv1d{nullptr};

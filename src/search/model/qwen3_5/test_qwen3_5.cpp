@@ -197,6 +197,31 @@ TEST(Model, Qwen35ModelLayerGDN0ConvState) {
   }
 }
 
+#if USE_HIP || USE_SAIL
+TEST(Model, Qwen35ModelLayerGDN0PackedAB) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(42);
+  auto opts = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16);
+  Qwen35GatedDeltaNet gdn(5120, 16, 48, 128, 128, 4, 1e-6, opts);
+  for (auto& param : gdn.parameters()) param.normal_(0, 0.02);
+  // 每行输入不同，检查 Decode 不会将上一行的 B 当成下一行的 A。
+  auto input = torch::randn({4, 5, 5120}, opts);
+  auto run = [&] {
+    torch::Tensor conv, state;
+    auto prefill = gdn.forward(input.narrow(1, 0, 4), &conv, &state);
+    auto step = gdn.forward(input.narrow(1, 4, 1), &conv, &state);
+    return std::vector<torch::Tensor>{prefill, step, state};
+  };
+  auto ref = run();
+  gdn.prepare_fused_weights();
+  auto actual = run();
+  for (size_t i = 0; i < ref.size(); ++i) {
+    SCOPED_TRACE(i);
+    ASSERT_TRUE(check_close("packed_ab", actual[i].cpu(), ref[i].cpu(), 1.0 / 128, 1e-3));
+  }
+}
+#endif
+
 TEST(Model, Qwen35ModelLayerGDN0RecurrentState) {
   torch::NoGradGuard no_grad;
   torch::manual_seed(42);
