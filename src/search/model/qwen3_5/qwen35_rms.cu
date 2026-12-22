@@ -317,7 +317,6 @@ torch::Tensor gpu_silu_and_mul(const torch::Tensor& gate_up) {
   return output;
 }
 
-#if USE_SAIL
 // 一个线程沿时间轴滑动一个通道。只有首块读写历史，后续块从本次输入取前三项。
 template <typename T, int Tile>
 static __global__ void qwen35_causal_conv1d_kernel(
@@ -336,7 +335,7 @@ static __global__ void qwen35_causal_conv1d_kernel(
   float p1 = start == 0 ? float(cache[2]) : float(input[(start - 2) * token_stride]);
   float p2 = start == 0 ? float(cache[3]) : float(input[(start - 1) * token_stride]);
 
-  // 按 [B, S, C] 分别写出连续 Q、K、V，避免 PLA 入口再做三次 contiguous。
+  // 按 [B, S, C] 分别写出连续 Q、K、V，避免 PLA / AITER 入口再做三次 contiguous。
   const int width = c < 2 * key_dim ? key_dim : channels - 2 * key_dim;
   T* out = c < key_dim ? q + c : (c < 2 * key_dim ? k + (c - key_dim) : v + (c - 2 * key_dim));
   out += (int64_t(b) * seq_len + start) * width;
@@ -382,7 +381,11 @@ std::vector<torch::Tensor> gpu_causal_conv1d_qkv(
   auto q = torch::empty({batch, seq_len, key_dim}, x.options());
   auto k = torch::empty_like(q);
   auto v = torch::empty({batch, seq_len, channels - 2 * key_dim}, x.options());
+#if USE_HIP
+  auto stream = c10::hip::getCurrentHIPStream(x.get_device()).stream();
+#else
   auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+#endif
   AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "qwen35_causal_conv1d", [&] {
     auto launch = [&]<int Tile>() {
       const dim3 grid((channels + 127) / 128, (seq_len + Tile - 1) / Tile, batch);
@@ -395,7 +398,10 @@ std::vector<torch::Tensor> gpu_causal_conv1d_qkv(
     if (seq_len == 1) launch.template operator()<1>();
     else launch.template operator()<16>();
   });
+#if USE_HIP && defined(C10_HIP_KERNEL_LAUNCH_CHECK)
+  C10_HIP_KERNEL_LAUNCH_CHECK();
+#else
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
   return {q, k, v};
 }
-#endif

@@ -197,7 +197,7 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   auto a = in_proj_a->forward(hidden_states);
 
   std::vector<torch::Tensor> qkv;
-#if USE_SAIL
+#if USE_HIP || USE_SAIL
   if (mixed_qkv.is_cuda() && mixed_qkv.stride(-1) == 1 && conv1d->weight.size(2) == 4 &&
       (mixed_qkv.scalar_type() == torch::kBFloat16 || mixed_qkv.scalar_type() == torch::kHalf) &&
       conv_state && conv_state->defined() && conv_state->is_contiguous() &&
