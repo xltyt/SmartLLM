@@ -10,6 +10,9 @@
 #include <torch/script.h>
 #include "kv_cache.h"
 #include "model/qwen3_5/qwen3_5.h"
+#if USE_SAIL
+#include "model/qwen3_5/qwen3_5_utils.h"
+#endif
 #if USE_NPU
 #include <torch_npu/torch_npu.h>
 
@@ -131,14 +134,27 @@ TEST(Model, Qwen35ModelLayerGDN0ConvState) {
 
   // 每个切分点先 Prefill，再逐 token Decode，检查卷积输出及每步的输入窗口。
   auto padded = torch::constant_pad_nd(conv_input, {kernel_size - 1, 0});
+#if USE_SAIL
+  const int key_dim = data.at("num_k_heads").toInt() * data.at("head_k_dim").toInt();
+  auto x = conv_input.transpose(1, 2).contiguous().to(torch::kCUDA);
+  auto w = weight.to(torch::kCUDA);
+#endif
   for (int64_t prefix = 1; prefix < conv_input.size(2); ++prefix) {
     SCOPED_TRACE(prefix);
     torch::Tensor conv_state;
+#if USE_SAIL
+    auto state = torch::zeros({x.size(0), x.size(2), kernel_size}, x.options());
+#endif
     auto output = torch::empty_like(conv_ref);
     for (int64_t start = 0; start < conv_input.size(2); ) {
       const auto end = start == 0 ? prefix : start + 1;
       SCOPED_TRACE(start);
       auto step = gdn.causal_conv1d(conv_input.slice(2, start, end), &conv_state);
+#if USE_SAIL
+      auto qkv = gpu_causal_conv1d_qkv(x.slice(1, start, end), w, state, key_dim, std::nullopt);
+      ASSERT_TRUE(torch::equal(torch::cat(qkv, -1).transpose(1, 2).cpu(), step));
+      ASSERT_TRUE(torch::equal(state.cpu(), conv_state));
+#endif
       output.slice(2, start, end).copy_(step);
       ASSERT_TRUE(torch::equal(conv_state, padded.narrow(2, end - 1, kernel_size)));
       start = end;

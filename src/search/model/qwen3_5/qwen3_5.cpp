@@ -184,14 +184,25 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   auto b = in_proj_b->forward(hidden_states);
   auto a = in_proj_a->forward(hidden_states);
 
-  // Conv State
-  // causal_conv1d 输入和输出均为 [batch_size, conv_dim, seq_len]，转置后为 [batch_size, seq_len, conv_dim]。
-  // QKVZ 融合前，QKV 在投影后已经转置（35ba00c）
-  // mixed_qkv = causal_conv1d(mixed_qkv, conv_state, padding_mask).transpose(1, 2);
-  mixed_qkv = causal_conv1d(mixed_qkv.transpose(1, 2), conv_state, padding_mask).transpose(1, 2);
-
-  //
-  auto qkv = mixed_qkv.split_with_sizes({_key_dim, _key_dim, _value_dim}, -1);
+  std::vector<torch::Tensor> qkv;
+#if USE_SAIL
+  if (mixed_qkv.is_cuda() && mixed_qkv.stride(-1) == 1 && conv1d->weight.size(2) == 4 &&
+      (mixed_qkv.scalar_type() == torch::kBFloat16 || mixed_qkv.scalar_type() == torch::kHalf) &&
+      conv_state && conv_state->defined() && conv_state->is_contiguous() &&
+      (!padding_mask || padding_mask->scalar_type() == torch::kBool) &&
+      batch_size > 0 && batch_size <= 65535 && seq_len > 0 && seq_len <= 65535) {
+    qkv = gpu_causal_conv1d_qkv(mixed_qkv, conv1d->weight, *conv_state, _key_dim, padding_mask);
+  }
+  else
+#endif
+  {
+    // causal_conv1d 输入和输出均为 [batch_size, conv_dim, seq_len]，转置后为 [batch_size, seq_len, conv_dim]。
+    // QKVZ 融合前，QKV 在投影后已经转置（35ba00c）
+    // mixed_qkv = causal_conv1d(mixed_qkv, conv_state, padding_mask).transpose(1, 2);
+    // 卷积融合前的 Torch 路径（2b7cbea），保留给无缓存及其他配置。
+    mixed_qkv = causal_conv1d(mixed_qkv.transpose(1, 2), conv_state, padding_mask).transpose(1, 2);
+    qkv = mixed_qkv.split_with_sizes({_key_dim, _key_dim, _value_dim}, -1);
+  }
   auto query = qkv[0].reshape({batch_size, seq_len, -1, _head_k_dim});
   auto key = qkv[1].reshape({batch_size, seq_len, -1, _head_k_dim});
   auto value = qkv[2].reshape({batch_size, seq_len, -1, _head_v_dim});

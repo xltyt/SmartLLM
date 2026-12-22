@@ -15,6 +15,9 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
 torch::Tensor gpu_rms_norm_gated(const torch::Tensor& x, const torch::Tensor& gate,
                                  const torch::Tensor& weight, float eps);
 torch::Tensor gpu_silu_and_mul(const torch::Tensor& gate_up);
+std::vector<torch::Tensor> gpu_causal_conv1d_qkv(
+  const torch::Tensor& x, const torch::Tensor& weight, torch::Tensor& state,
+  int key_dim, const std::optional<torch::Tensor>& padding_mask);
 #endif
 
 #if USE_HIP_AITER_GDN

@@ -167,4 +167,85 @@ torch::Tensor gpu_silu_and_mul(const torch::Tensor& gate_up) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return output;
 }
+
+// 一个线程沿时间轴滑动一个通道。只有首块读写历史，后续块从本次输入取前三项。
+template <typename T, int Tile>
+static __global__ void qwen35_causal_conv1d_kernel(
+    const T* x, const T* weight, T* state, const int64_t* lengths,
+    T* q, T* k, T* v, int channels, int key_dim, int seq_len,
+    int64_t batch_stride, int64_t token_stride) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels) return;
+  const int b = blockIdx.z;
+  const int start = blockIdx.y * Tile;
+  const T* input = x + b * batch_stride + c;
+  T* cache = state + (int64_t(b) * channels + c) * 4;
+  const T* w = weight + c * 4;
+  const float w0 = float(w[0]), w1 = float(w[1]), w2 = float(w[2]), w3 = float(w[3]);
+  float p0 = start == 0 ? float(cache[1]) : float(input[(start - 3) * token_stride]);
+  float p1 = start == 0 ? float(cache[2]) : float(input[(start - 2) * token_stride]);
+  float p2 = start == 0 ? float(cache[3]) : float(input[(start - 1) * token_stride]);
+
+  // 按 [B, S, C] 分别写出连续 Q、K、V，避免 PLA 入口再做三次 contiguous。
+  const int width = c < 2 * key_dim ? key_dim : channels - 2 * key_dim;
+  T* out = c < key_dim ? q + c : (c < 2 * key_dim ? k + (c - key_dim) : v + (c - 2 * key_dim));
+  out += (int64_t(b) * seq_len + start) * width;
+  #pragma unroll
+  for (int i = 0; i < Tile; ++i) {
+    if (start + i >= seq_len) break;
+    const float cur = float(input[(start + i) * token_stride]);
+    // 先按卷积输出精度舍入，再用 FP32 计算 SiLU。
+    const float y = float(static_cast<T>(p0 * w0 + p1 * w1 + p2 * w2 + cur * w3));
+    out[i * width] = static_cast<T>(y / (1.f + expf(-y)));
+    p0 = p1;
+    p1 = p2;
+    p2 = cur;
+  }
+  if (start == 0) {
+    // 保留最后四个有效的卷积前输入。短序列从旧窗口左移，右侧 padding 不写入缓存。
+    const int length = lengths ? int(lengths[b]) : seq_len;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int t = length - 4 + j;
+      cache[j] = t < 0 ? cache[t + 4] : input[t * token_stride];
+    }
+  }
+}
+
+std::vector<torch::Tensor> gpu_causal_conv1d_qkv(
+    const torch::Tensor& x, const torch::Tensor& weight, torch::Tensor& state,
+    int key_dim, const std::optional<torch::Tensor>& padding_mask) {
+  const c10::DeviceGuard guard(x.device());
+  const int batch = x.size(0), seq_len = x.size(1), channels = x.size(2);
+  TORCH_CHECK(weight.sizes() == torch::IntArrayRef({channels, 1, 4}) && weight.is_contiguous() &&
+              weight.device() == x.device() && weight.scalar_type() == x.scalar_type(),
+              "Invalid GDN convolution weight");
+  TORCH_CHECK(state.sizes() == torch::IntArrayRef({batch, channels, 4}) &&
+              state.device() == x.device() && state.scalar_type() == x.scalar_type(),
+              "Invalid GDN convolution state");
+  torch::Tensor lengths;
+  if (padding_mask) {
+    TORCH_CHECK(padding_mask->sizes() == torch::IntArrayRef({batch, seq_len}) &&
+                padding_mask->device() == x.device(), "Invalid GDN padding mask");
+    lengths = padding_mask->sum(1, false, torch::kInt64);
+  }
+  auto q = torch::empty({batch, seq_len, key_dim}, x.options());
+  auto k = torch::empty_like(q);
+  auto v = torch::empty({batch, seq_len, channels - 2 * key_dim}, x.options());
+  auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "qwen35_causal_conv1d", [&] {
+    auto launch = [&]<int Tile>() {
+      const dim3 grid((channels + 127) / 128, (seq_len + Tile - 1) / Tile, batch);
+      qwen35_causal_conv1d_kernel<scalar_t, Tile><<<grid, 128, 0, stream>>>(
+        x.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(), state.data_ptr<scalar_t>(),
+        lengths.defined() ? lengths.data_ptr<int64_t>() : nullptr,
+        q.data_ptr<scalar_t>(), k.data_ptr<scalar_t>(), v.data_ptr<scalar_t>(),
+        channels, key_dim, seq_len, x.stride(0), x.stride(1));
+    };
+    if (seq_len == 1) launch.template operator()<1>();
+    else launch.template operator()<16>();
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {q, k, v};
+}
 #endif
