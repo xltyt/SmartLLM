@@ -75,6 +75,11 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
 }
 
 #if USE_SAIL
+// GDN RMSNormGated 融合前，以下 Torch 实现仍用于 Qwen35RMSNormGated::forward 的回退路径（4a2d19a）
+// auto x_f32 = x.to(torch::kFloat32);
+// auto normed = x_f32 * torch::rsqrt(x_f32.pow(2).mean(-1, true) + _eps);
+// auto scaled = _weight * normed.to(x.scalar_type());
+// return (scaled * torch::silu(gate.to(torch::kFloat32))).to(x.scalar_type());
 // 每个 warp 处理一个 128 维的 V 头。Z 是 QKVZ 的切片，跨 token 保留原始步长。
 template <typename T>
 static __global__ void qwen35_rms_gated_kernel(

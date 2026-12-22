@@ -13,6 +13,10 @@ Qwen35RMSNorm::Qwen35RMSNorm(int hidden_size, float eps, torch::TensorOptions te
 }
 
 torch::Tensor Qwen35RMSNorm::forward(const torch::Tensor& x, torch::Tensor* residual) {
+  // Add + RMSNorm 融合前，残差加法由调用方完成（4847908）
+  // auto x_f32 = x.to(torch::kFloat32);
+  // auto normed = x_f32 * torch::rsqrt(x_f32.pow(2).mean(-1, true) + _eps);
+  // return (normed * (1.0 + _weight.to(torch::kFloat32))).to(x.scalar_type());
 #if USE_NPU
   if (x.device().is_privateuseone()) {
     if (!_scale.defined()) {
@@ -161,6 +165,9 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
     initial_state = *recurrent_state;
   }
 
+  // GDN QKVZ 融合前，QKV 和 Z 分别投影，Z 展平为二维（35ba00c）
+  // auto mixed_qkv = in_proj_qkv->forward(hidden_states).transpose(1, 2);
+  // auto z = in_proj_z->forward(hidden_states).reshape({-1, _head_v_dim});
   torch::Tensor mixed_qkv, z;
   if (_qkvz_weight.defined()) {
     auto qkvz = torch::linear(hidden_states, _qkvz_weight);
@@ -179,6 +186,8 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
 
   // Conv State
   // causal_conv1d 输入和输出均为 [batch_size, conv_dim, seq_len]，转置后为 [batch_size, seq_len, conv_dim]。
+  // QKVZ 融合前，QKV 在投影后已经转置（35ba00c）
+  // mixed_qkv = causal_conv1d(mixed_qkv, conv_state, padding_mask).transpose(1, 2);
   mixed_qkv = causal_conv1d(mixed_qkv.transpose(1, 2), conv_state, padding_mask).transpose(1, 2);
 
   //
@@ -187,6 +196,8 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   auto key = qkv[1].reshape({batch_size, seq_len, -1, _head_k_dim});
   auto value = qkv[2].reshape({batch_size, seq_len, -1, _head_v_dim});
   auto project = [&](const torch::Tensor& output) {
+    // QKVZ 融合前，递推输出与二维 Z 对齐（35ba00c）
+    // auto normed = norm->forward(output.reshape({-1, _head_v_dim}), z);
     auto normed = norm->forward(output.reshape_as(z), z);
     return out_proj->forward(normed.reshape({batch_size, seq_len, _value_dim}));
   };
@@ -214,6 +225,21 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
     g.masked_fill_(padding, 0);
     beta.masked_fill_(padding, 0);
   }
+  // 接入 PLA / AITER 前，Prefill 和 Decode 都先扩展 Q、K，再逐 token 递推（51b82ca）
+  // if (_num_key_value_groups > 1) {
+  //   query = query.repeat_interleave(_num_key_value_groups, 2);
+  //   key = key.repeat_interleave(_num_key_value_groups, 2);
+  // }
+  // auto [output, state] = torch_recurrent_gated_delta_rule(
+  //   query,
+  //   key,
+  //   value,
+  //   g,
+  //   beta,
+  //   initial_state,
+  //   recurrent_state != nullptr,
+  //   true
+  //   );
   if (!use_fused_gdn && _num_key_value_groups > 1) {
     query = query.repeat_interleave(_num_key_value_groups, 2);
     key = key.repeat_interleave(_num_key_value_groups, 2);
@@ -233,6 +259,9 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
       *recurrent_state = state.value();
     }
   }
+  // 接入专用递推前，输出处理尚未提取为 Prefill 和 Decode 共用的 project（51b82ca）
+  // output = norm->forward(output.reshape({-1, _head_v_dim}), z);
+  // return out_proj->forward(output.reshape({batch_size, seq_len, _value_dim}));
   return project(output);
 }
 
@@ -397,6 +426,12 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
   ) {
   const auto batch_size = hidden_states.size(0);
   const auto seq_len = hidden_states.size(1);
+  // Self Attention QKV 融合前，三次独立投影，Q 投影包含每个头的 gate（4847908）
+  // auto q_gate = q_proj->forward(hidden_states).view({batch_size, seq_len, -1, 2 * _head_dim}).chunk(2, -1);
+  // auto query = q_norm->forward(q_gate[0]).transpose(1, 2);
+  // auto gate = q_gate[1].reshape({batch_size, seq_len, -1});
+  // auto key = k_norm->forward(k_proj->forward(hidden_states).view({batch_size, seq_len, -1, _head_dim})).transpose(1, 2);
+  // auto value = v_proj->forward(hidden_states).view({batch_size, seq_len, -1, _head_dim}).transpose(1, 2);
   torch::Tensor q, k, v;
   if (_qkv_weight.defined()) {
     auto qkv = torch::linear(hidden_states, _qkv_weight);
@@ -430,6 +465,10 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
     std::tie(key, value) = _kv_cache->update(_kv_cache_idx, key, value, start_pos);
   }
 
+  // 接入 FlashAttention 前，统一使用 eager attention（e875ae6）
+  // auto [attn_output, attn_weights] = eager_attention_forward(
+  //   query, key, value, _num_key_value_groups, attention_mask, std::pow(_head_dim, -0.5)
+  //   );
   const double scale = std::pow(_head_dim, -0.5);
   torch::Tensor attn_output, attn_weights;
 #if USE_QWEN35_FA
@@ -459,6 +498,8 @@ void Qwen35MLP::prepare_fused_weights() {
 }
 
 torch::Tensor Qwen35MLP::forward(const torch::Tensor& x) {
+  // MLP Gate/Up 分别投影（4847908）。当前融合分支只合并投影，SiLU 和乘法仍分开执行。
+  // return down_proj->forward(torch::silu(gate_proj->forward(x)) * up_proj->forward(x));
   if (_gate_up_weight.defined()) {
     auto gate_up = torch::linear(x, _gate_up_weight).chunk(2, -1);
     return down_proj->forward(torch::silu(gate_up[0]) * gate_up[1]);
@@ -542,6 +583,8 @@ torch::Tensor Qwen35DecoderLayer::forward(
   const Qwen35FlashAttention* flash
   ) {
   TORCH_CHECK(linear_attn || self_attn, "Decoder forward requires a complete layer configuration");
+  // 跨层残差融合前，输入已包含上一层的残差（4847908）
+  // auto x = input_layernorm->forward(hidden_states);
   auto skip = residual ? *residual : torch::Tensor();
   torch::Tensor x;
   if (skip.defined()) {
@@ -563,6 +606,9 @@ torch::Tensor Qwen35DecoderLayer::forward(
   else {
     x = std::get<0>(self_attn->forward(x, position_embeddings, attention_mask, start_pos, decode_context, flash));
   }
+  // 跨层残差融合前，两次残差加法都在当前层完成（4847908）
+  // auto residual = hidden_states + x;
+  // return residual + mlp->forward(post_attention_layernorm->forward(residual));
   auto output = mlp->forward(post_attention_layernorm->forward(x, &skip));
   if (residual) {
     // 将 MLP 的残差加法交给下一层的输入 RMSNorm，末层交给最终 RMSNorm。
@@ -880,6 +926,9 @@ torch::Tensor Qwen35Model::forward_hidden(
       flash ? &*flash : nullptr
       );
   }
+  // 跨层残差融合前，末层已完成残差加法（4847908）
+  // hidden_states = this->norm->forward(hidden_states);
+  // return hidden_states;
   return norm->forward(hidden_states, residual.defined() ? &residual : nullptr);
 }
 
