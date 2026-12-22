@@ -498,10 +498,22 @@ void Qwen35MLP::prepare_fused_weights() {
 }
 
 torch::Tensor Qwen35MLP::forward(const torch::Tensor& x) {
-  // MLP Gate/Up 分别投影（4847908）。当前融合分支只合并投影，SiLU 和乘法仍分开执行。
+  // MLP Gate/Up 分别投影（4847908）。
   // return down_proj->forward(torch::silu(gate_proj->forward(x)) * up_proj->forward(x));
   if (_gate_up_weight.defined()) {
-    auto gate_up = torch::linear(x, _gate_up_weight).chunk(2, -1);
+    // 只合并 Gate/Up 投影，SiLU 和乘法仍分开执行（fa42153）。
+    // auto gate_up = torch::linear(x, _gate_up_weight).chunk(2, -1);
+    // return down_proj->forward(torch::silu(gate_up[0]) * gate_up[1]);
+    auto packed = torch::linear(x, _gate_up_weight);
+#if USE_SAIL
+    // 每行的 Gate 和 Up 各按 8 个元素一组处理，grid.y 对应 token 数。
+    if (packed.is_cuda() && packed.is_contiguous() && packed.numel() > 0 && packed.size(-1) % 16 == 0 &&
+        packed.numel() / packed.size(-1) <= 65535 &&
+        (packed.scalar_type() == torch::kBFloat16 || packed.scalar_type() == torch::kHalf)) {
+      return down_proj->forward(gpu_silu_and_mul(packed));
+    }
+#endif
+    auto gate_up = packed.chunk(2, -1);
     return down_proj->forward(torch::silu(gate_up[0]) * gate_up[1]);
   }
   return down_proj->forward(torch::silu(gate_proj->forward(x)) * up_proj->forward(x));

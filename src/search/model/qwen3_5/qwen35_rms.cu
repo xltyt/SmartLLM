@@ -126,4 +126,45 @@ torch::Tensor gpu_rms_norm_gated(const torch::Tensor& x, const torch::Tensor& ga
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return output;
 }
+
+// 每行按 [gate, up] 排列，每个线程读写 8 个相邻的 BF16 / FP16 元素。
+template <typename T>
+struct alignas(16) SiluVec {
+  T data[8];
+};
+
+template <typename T>
+static __global__ void qwen35_silu_and_mul_kernel(
+    const SiluVec<T>* gate_up, SiluVec<T>* out, int width) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= width) return;
+  const int64_t row = int64_t(blockIdx.y) * width;
+  auto gate = gate_up[2 * row + col];
+  const auto up = gate_up[2 * row + width + col];
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float v = float(gate.data[i]);
+    // 保留 torch::silu 的中间舍入，再乘 up。
+    const T silu = static_cast<T>(v / (1.f + expf(-v)));
+    gate.data[i] = static_cast<T>(float(silu) * float(up.data[i]));
+  }
+  out[row + col] = gate;
+}
+
+torch::Tensor gpu_silu_and_mul(const torch::Tensor& gate_up) {
+  const c10::DeviceGuard guard(gate_up.device());
+  auto shape = gate_up.sizes().vec();
+  shape.back() /= 2;
+  auto output = torch::empty(shape, gate_up.options());
+  const int width = shape.back() / 8;
+  const dim3 grid((width + 127) / 128, gate_up.numel() / gate_up.size(-1));
+  auto stream = c10::cuda::getCurrentCUDAStream(gate_up.get_device()).stream();
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(gate_up.scalar_type(), "qwen35_silu_and_mul", [&] {
+    qwen35_silu_and_mul_kernel<scalar_t><<<grid, 128, 0, stream>>>(
+      reinterpret_cast<const SiluVec<scalar_t>*>(gate_up.data_ptr<scalar_t>()),
+      reinterpret_cast<SiluVec<scalar_t>*>(output.data_ptr<scalar_t>()), width);
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return output;
+}
 #endif

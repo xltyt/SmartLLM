@@ -81,3 +81,4 @@
 | 2026-12-23 | qwen3.8: 使用FA |
 | 2026-12-23 | qwen3.8: GDN RMSNormGated融合 |
 | 2026-12-23 | qwen3.8: GDN QKVZ投影融合 |
+| 2026-12-23 | qwen3.8: MLP SiLUAndMul融合 |
