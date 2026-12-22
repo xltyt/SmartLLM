@@ -83,6 +83,11 @@ void Runner::initialize(
   TORCH_CHECK(config_file.is_open(), "Cannot open model config: ", model_path, "/config.json");
   auto config = nlohmann::json::parse(config_file);
   const bool qwen35 = config.at("model_type") == "qwen3_5";
+#if USE_SAIL
+  if (dtype == torch::ScalarType::Undefined) {
+    dtype = qwen35 && device.is_cuda() ? torch::kBFloat16 : torch::kHalf;
+  }
+#endif
 #if USE_GPU
   TORCH_CHECK(qwen35 || max_batch_size == 1, "Qwen3 batched static decode supports CPU and NPU only");
 #endif

@@ -19,7 +19,7 @@ AVAILABLE := cpu
 ifeq ($(PLATFORM),amd64)
   CUDA_HOME ?= $(or $(CUDA_PATH),/usr/local/cuda-12.2)
   ROCM_HOME ?= $(or $(ROCM_PATH),/opt/rocm)
-  # SAIL also provides nvcc. Use its installed Torch without building CPU/CUDA Torch.
+  # SAIL also provides nvcc. Select the native PPU build before probing CUDA.
   ifneq ($(shell command -v ppu-smi || command -v hgcc)$(wildcard /usr/local/PPU_SDK/bin/hgcc),)
     AVAILABLE := sail
   else ifneq ($(shell command -v nvidia-smi || command -v nvcc)$(wildcard $(CUDA_HOME)/bin/nvcc $(CUDA_HOME)/include/cuda_runtime.h /usr/local/cuda/bin/nvcc),)
@@ -41,6 +41,10 @@ else ifneq ($(filter sail ppu,$(MODE)),)
   BUILD_MODES := sail
 else
   BUILD_MODES := $(or $(filter $(MODE),$(AVAILABLE)),cpu)
+endif
+
+ifneq ($(filter sail ppu,$(BUILD_MODES)),)
+  override CPU_COUNT := 4
 endif
 
 prep:

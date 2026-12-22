@@ -83,3 +83,4 @@
 | 2026-12-23 | qwen3.8: GDN QKVZ投影融合 |
 | 2026-12-23 | qwen3.8: MLP SiLUAndMul融合 |
 | 2026-12-23 | qwen3.8: GDN CausalConv1d 融合 |
+| 2026-12-23 | qwen3.8: 使用DeepGEMM |

@@ -38,6 +38,12 @@ else
 	@if [ ! -d ../../$(PLATFORM)/local/torch/cpu/include ]; then          cd torch && MODE=cpu PLATFORM=$(PLATFORM) bash build.sh; fi
 endif
 endif
+ifneq ($(filter sail ppu,$(MODE)),)
+	@if [ ! -f ../../$(PLATFORM)/local/torch/sail/lib/libtorch_cuda.a ]; then cd torch/sail && PLATFORM=$(PLATFORM) bash build.sh; fi
+	@if [ ! -f ../../$(PLATFORM)/local/deepgemm/sail/include/deep_gemm/impls/bf16_gemm_cute_free.cuh ]; then cd deepgemm/sail && PLATFORM=$(PLATFORM) bash build.sh; fi
+	@if [ ! -f ../../$(PLATFORM)/local/flash-attention/sail/lib/libfa3_sail.a ]; then cd flash-attention/sail && PLATFORM=$(PLATFORM) bash build.sh; fi
+	@if [ ! -f ../../$(PLATFORM)/local/pla/sail/lib/libpla_sail.a ]; then cd pla && PLATFORM=$(PLATFORM) bash build.sh; fi
+endif
 ifneq ($(filter hip,$(MODE)),)
 ifndef TORCH_ROOT
 	@if [ ! -f ../../$(PLATFORM)/local/torch/hip/lib/libtorch_hip.so ]; then cd torch && MODE=hip PLATFORM=$(PLATFORM) bash build.sh; fi

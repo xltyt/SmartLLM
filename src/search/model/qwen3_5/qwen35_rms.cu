@@ -7,7 +7,8 @@
 #include <c10/hip/HIPStream.h>
 namespace block_ops = hipcub;
 #elif USE_SAIL
-#include <cuda_runtime.h>
+// #include <cuda_runtime.h>
+#include <hggc_runtime.h>
 #include <cub/block/block_reduce.cuh>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>

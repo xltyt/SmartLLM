@@ -62,39 +62,31 @@ endif
 
 TORCH_INCLUDE =
 ifneq ($(SAIL_MODE),)
-  # Prefer the local SAIL installation, then the active Python environment.
-  PYTHON ?= python3
-  ifeq ($(filter clean distclean,$(MAKECMDGOALS)),)
-    ifneq ($(wildcard $(THIRD_DIR)/torch/sail/lib/libtorch_cuda.so),)
-      TORCH_ROOT ?= $(THIRD_DIR)/torch/sail
-    endif
-    ifndef TORCH_ROOT
-      TORCH_ROOT := $(shell $(PYTHON) -c 'import os, torch; print(os.path.dirname(torch.__file__) if getattr(torch.version, "ppu", None) else "")')
-    endif
-    ifeq ($(wildcard $(TORCH_ROOT)/lib/libtorch_cuda.so),)
-      $(error MODE=sail requires PyTorch-for-SAIL. Set PYTHON or TORCH_ROOT)
-    endif
-  endif
-  TORCH_CXX11_ABI ?= 1
-  SAIL_CUDA_HOME ?= $(if $(CUDA_HOME),$(CUDA_HOME),/usr/local/PPU_SDK/CUDA_SDK)
-  SAIL_NVCC ?= $(SAIL_CUDA_HOME)/bin/nvcc
-  TORCH_INCLUDE = -I$(SAIL_CUDA_HOME)/include
+  PPU_SDK ?= /usr/local/PPU_SDK
+  PCCL_LIB_DIR ?= /usr/local/pccl/lib
+  SAIL_ARCH ?= ppu_15
+  # The existing PPU safetensors and Abseil archives contain non-PIE objects.
+  LDFLAGS ?= -no-pie
+  override TORCH_ROOT := $(THIRD_DIR)/torch/sail
+  TORCH_CXX11_ABI := 1
+  FA_LIB := $(THIRD_DIR)/flash-attention/sail/lib/libfa3_sail.a
+  PLA_LIB := $(THIRD_DIR)/pla/sail/lib/libpla_sail.a
+  OBJS_DIR := $(OBJS_DIR)-static-$(SAIL_ARCH)
+  QWEN35_DG_DIR := model/qwen3_5/deepgemm/sail
+  QWEN35_DG_LIB := $(OBJS_DIR)/$(QWEN35_DG_DIR)/libqwen35_deepgemm_sail.a
   QWEN35_GPU_OBJ := $(OBJS_DIR)/model/qwen3_5/qwen35_rms.o
-  TORCH_LIB = -Wl,--no-as-needed -ltorch_cuda -lc10_cuda -Wl,--as-needed -lc10 -ltorch_cpu -ltorch
-  TORCH_LIB += -L$(SAIL_CUDA_HOME)/lib64 -lcudart -Wl,-rpath,$(SAIL_CUDA_HOME)/lib64 -Wl,-rpath,$(TORCH_ROOT)/lib
-  # PLA 1.1 exports the native FlashQLA and v-last entry points from its Torch extensions.
-  SAIL_SITE := $(abspath $(TORCH_ROOT)/..)
-  SAIL_PLA ?= $(if $(wildcard $(SAIL_SITE)/pla-1.1.0*.dist-info),1,0)
-  ifeq ($(SAIL_PLA),1)
-    PLA_LIBS := $(wildcard $(SAIL_SITE)/pla/prefill/flashqla/_C*.so $(SAIL_SITE)/pla/decode/gdn/v_last/_C*.so)
-    ifneq ($(words $(PLA_LIBS)),2)
-      $(error SAIL_PLA=1 requires PLA 1.1 FlashQLA and v-last in $(SAIL_SITE))
-    endif
-    CFLAGS += -DUSE_SAIL_PLA=1
-    PLA_PYTHON := $(abspath $(SAIL_SITE)/../../lib$(notdir $(abspath $(SAIL_SITE)/..)).so)
-    TORCH_LIB += $(PLA_LIBS) -Wl,--no-as-needed -ltorch_python $(PLA_PYTHON) -Wl,--as-needed
-    TORCH_LIB += -Wl,-rpath,$(SAIL_SITE)/../..
-  endif
+  CFLAGS += -DUSE_PPU=1 -DUSE_HGGC=1 -DUSE_SAIL_PLA=1 -DUSE_QWEN35_FA=1
+  TORCH_INCLUDE = -I$(TORCH_ROOT)/include/.ppu_compat
+  TORCH_INCLUDE += -I$(PPU_SDK)/include -I$(PPU_SDK)/targets/x86_64-linux/include
+  # Keep operator registration objects even when no direct C++ symbol refers to them.
+  TORCH_LIB = -Wl,--start-group $(PLA_LIB)
+  TORCH_LIB += -Wl,--whole-archive $(FA_LIB) $(addprefix $(TORCH_ROOT)/lib/lib,torch.a torch_cpu.a torch_cuda.a c10_cuda.a) -Wl,--no-whole-archive
+  TORCH_LIB += $(addprefix $(TORCH_ROOT)/lib/lib,c10.a cpuinfo.a)
+  TORCH_LIB += $(wildcard $(addprefix $(TORCH_ROOT)/lib/lib,Caffe2_perfkernels_*.a caffe2_protos.a sleef.a fmt.a clog.a pthreadpool.a))
+  TORCH_LIB += $(addprefix $(TORCH_ROOT)/lib/lib,onnx.a onnx_proto.a protobuf.a) -Wl,--end-group
+  TORCH_LIB += -L$(PPU_SDK)/lib -Wl,-rpath,$(PPU_SDK)/lib -L$(PCCL_LIB_DIR) -Wl,-rpath,$(PCCL_LIB_DIR)
+  TORCH_LIB += -lhggcrt1 -lhggc -lhgrtc -lacblas -lacblasLt -lacrand -lacfft -lacsolver -lacsparse -lhgToolsExt -lpccl -lopenblas -lnuma
+  SAIL_ARCHIVES := $(filter %.a,$(TORCH_LIB))
 else ifeq ($(MODE),hip)
   ROCM_HOME ?= $(if $(ROCM_PATH),$(ROCM_PATH),/opt/rocm)
   HIPCC ?= $(ROCM_HOME)/bin/hipcc
@@ -132,22 +124,16 @@ else
 endif
 
 # Use the compiled FlashAttention extension matching the active LibTorch.
-ifneq ($(SAIL_MODE)$(filter hip,$(MODE)),)
+ifeq ($(MODE),hip)
   FA_SITE := $(abspath $(TORCH_ROOT)/..)
   FA_PKG := $(CURRENT_DIR)/../3rd_party/flash-attention/pkg
-  ifneq ($(SAIL_MODE),)
-    FA_LIB ?= $(firstword $(wildcard $(FA_SITE)/flash_attn_3/_C*.so))
-  else
-    FA_LIB ?= $(firstword $(wildcard $(FA_PKG)/flash_attn_2_cuda*.so $(FA_SITE)/flash_attn_2_cuda*.so))
-  endif
+  FA_LIB ?= $(firstword $(wildcard $(FA_PKG)/flash_attn_2_cuda*.so $(FA_SITE)/flash_attn_2_cuda*.so))
   ifneq ($(FA_LIB),)
     FA_PYTHON_NAME := $(notdir $(abspath $(FA_SITE)/..))
     FA_PYTHON ?= $(or $(wildcard $(FA_SITE)/../../lib$(FA_PYTHON_NAME).so),-l$(FA_PYTHON_NAME))
     CFLAGS += -DUSE_QWEN35_FA=1
     TORCH_LIB += -Wl,--no-as-needed -ltorch $(FA_LIB) $(FA_PYTHON) -Wl,--as-needed -Wl,-rpath,$(FA_SITE)/../..
-    ifeq ($(MODE),hip)
-      TORCH_LIB += -Wl,--no-as-needed -ltorch_python -Wl,--as-needed
-    endif
+    TORCH_LIB += -Wl,--no-as-needed -ltorch_python -Wl,--as-needed
   endif
 endif
 
@@ -203,6 +189,11 @@ BASE_LIBS += \
   -lrt \
   -ldl \
   -lpthread
+
+ifneq ($(SAIL_MODE),)
+  # Keep brpc on the project protobuf and protoc. Torch archives use absolute paths.
+  BASE_LIBS := $(filter-out -L$(TORCH_ROOT)/lib,$(BASE_LIBS))
+endif
 
 ifeq ($(OS),Darwin)
   BASE_LIBS := $(filter-out -lrt,$(BASE_LIBS))
@@ -361,6 +352,24 @@ test: \
 	$(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_TOKEN_MODULE_NAME)
 
+ifneq ($(SAIL_MODE),)
+  # GNU Make 4.3+ tracks the archives without adding them to $^ a second time.
+  $(BINS): .EXTRA_PREREQS := $(wildcard $(SAIL_ARCHIVES))
+  $(TEST_DIR)/%_sail: .EXTRA_PREREQS := $(wildcard $(SAIL_ARCHIVES))
+  $(OBJS_DIR)/search.pb.o: | prep
+  $(OBJS_DIR)/main.o: $(OBJS_DIR)/search.pb.o
+  $(OBJS_DIR)/model/qwen3_5/qwen3_5.o $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o: $(QWEN35_DG_DIR)/sail_linear.h
+.PHONY: check-sail
+check-sail: all
+	@set -e; for bin in $(BINS) $(TEST_DIR)/test_*_sail; do \
+	  deps=$$(ldd "$$bin") || exit 1; \
+	  if echo "$$deps" | grep -E 'not found|lib(torch|c10|python|deepgemm|pla_sail|fa3_sail)[^/ ]*\.so|site-packages/|_C[^/ ]*\.so'; then \
+	    echo "Unexpected runtime dependencies in $$bin" >&2; exit 1; \
+	  fi; \
+	  echo "Checked $$bin"; \
+	done
+endif
+
 $(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) : \
 	$(OBJS_DIR)/layers/test_layers.o \
 	$(OBJS_DIR)/layers/activation.o \
@@ -443,6 +452,19 @@ $(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) : \
 # Use the Protobuf headers matching the project's protoc and brpc before Torch's copy.
 $(OBJS_DIR)/search.pb.o $(OBJS_DIR)/main.o: INCLUDES := -I$(THIRD_DIR)/include/ $(INCLUDES)
 
+ifneq ($(SAIL_MODE),)
+  QWEN35_TARGETS := $(BINS) $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME)
+  $(QWEN35_TARGETS): $(QWEN35_DG_LIB)
+  # Run the four hgcc jobs before the main parallel build.
+  ifneq ($(filter all test check-sail $(QWEN35_TARGETS),$(or $(MAKECMDGOALS),all)),)
+    SAIL_BUILD_FIRST := $(QWEN35_DG_LIB)
+    $(OBJS_PB) $(QWEN35_GPU_OBJ): | $(SAIL_BUILD_FIRST)
+  endif
+$(QWEN35_DG_LIB): $(addprefix $(QWEN35_DG_DIR)/,build.sh generate_sail.cpp sail_kernel.cuh sail_linear.cpp sail_linear.h) \
+                 $(wildcard $(THIRD_DIR)/deepgemm/sail/include/deep_gemm/impls/bf16_gemm_cute_free.cuh)
+	PPU_SDK="$(PPU_SDK)" CXX="$(CXX)" bash $< "$(THIRD_DIR)" "$(abspath $(OBJS_DIR))"
+endif
+
 ifneq ($(QWEN35_GPU_OBJ),)
 $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME): $(QWEN35_GPU_OBJ)
 $(OBJS_DIR)/model/qwen3_5/qwen3_5.o: Makefile $(OBJS_DIR)/.flash-attn-$(if $(FA_LIB),1,0)
@@ -455,7 +477,7 @@ $(QWEN35_GPU_OBJ): model/qwen3_5/qwen35_rms.cu model/qwen3_5/qwen3_5_utils.h
 ifeq ($(MODE),hip)
 	$(HIPCC) -x hip $(HIP_ARCH_FLAGS) $(filter-out -fopenmp,$(CXXFLAGS)) $(INCLUDES) -c $< -o $@
 else
-	$(SAIL_NVCC) -std=$(CXX_STANDARD) -O2 -arch=sm_80 -Xcompiler -fPIC $(filter -D%,$(CXXFLAGS)) -I$(SAIL_CUDA_HOME)/include/cccl $(INCLUDES) -c $< -o $@
+	$(PPU_SDK)/bin/hgcc -std=$(CXX_STANDARD) -O2 -arch=$(SAIL_ARCH) -Xcompiler -fPIC $(filter -D%,$(CXXFLAGS)) $(INCLUDES) -c $< -o $@
 endif
 endif
 
@@ -513,7 +535,7 @@ $(OBJS_DIR)/flags.o: flags.h
 # Tokenizer constructor signatures and slot layout are shared with test callers.
 $(OBJS_DIR)/engine.o $(OBJS_DIR)/token/core_bpe.o $(OBJS_DIR)/token/tiktoken.o $(OBJS_DIR)/token/qwen_token.o $(OBJS_DIR)/token/test_token.o $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/model/qwen3/test_qwen3.o: token/core_bpe.h token/tiktoken.h token/qwen_token.h
 
-$(OBJS_DIR)/%.o:%.cpp
+$(OBJS_DIR)/%.o:%.cpp | $(SAIL_BUILD_FIRST)
 	@mkdir -p $(shell dirname $@)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 $(OBJS_DIR)/%.o:%.cc
@@ -521,6 +543,9 @@ $(OBJS_DIR)/%.o:%.cc
 	$(CC) $(CFLAGS) $(INCLUDES) -c $? -o $@
 
 clean:
+ifneq ($(SAIL_MODE),)
+	rm -rf $(OBJS_DIR)/$(QWEN35_DG_DIR)
+endif
 	rm -f $(OBJS)
 	rm -f $(OBJS_DIR)/search.pb.*
 	rm -f $(OBJS_DIR)/main.o

@@ -335,6 +335,10 @@ void Engine::run(
 #endif
 #if USE_NPU || USE_HIP
     const auto dtype = torch::kBFloat16;
+#elif USE_SAIL
+    // const auto dtype = torch::kHalf;
+    // Runner selects the PPU service precision from model_type.
+    const auto dtype = torch::ScalarType::Undefined;
 #else
     const auto dtype = torch::kHalf;
 #endif

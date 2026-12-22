@@ -9,14 +9,17 @@
 // decode/v-last/fused_sigmoid_gating_v_last.cpp). No Python calls during inference.
 void launch_chunk_local_cumsum_qk_norm_cute(
   const float*, const int*, const int*, float*, const void*, const void*, void*, void*,
-  int, int, int, int, int, cudaStream_t);
+  // int, int, int, int, int, cudaStream_t);
+  int, int, int, int, int, hggcStream_t);
 void launch_kkt_solve_cute(
   const void*, const float*, void*, const int*, const int*,
-  int, int, int, int, int, int, int, int, cudaStream_t);
+  // int, int, int, int, int, int, int, int, cudaStream_t);
+  int, int, int, int, int, int, int, int, hggcStream_t);
 void launch_fused_fwd_cp_cute(
   void*, const void*, const void*, const void*, const void*, const float*, const float*,
   const void*, void*, void*, const void*, bool, const int*, const int*, const int*, const int*,
-  const int*, const signed char*, int, int, int, int, int, float, int, int64_t, int, int, int, cudaStream_t);
+  // const int*, const signed char*, int, int, int, int, int, float, int, int64_t, int, int, int, cudaStream_t);
+  const int*, const signed char*, int, int, int, int, int, float, int, int64_t, int, int, int, hggcStream_t);
 at::Tensor fused_sigmoid_gating_delta_rule_forward(
   const at::Tensor&, const at::Tensor&, const at::Tensor&, float, float,
   const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,

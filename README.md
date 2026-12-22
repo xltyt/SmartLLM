@@ -2,6 +2,13 @@
 
 # Compile
 git submodule update --init --recursive  
+## PPU
+export PPU_SDK=/usr/local/PPU_SDK
+export PATH="$PPU_SDK/bin:$PATH"
+make -C src MODE=ppu
+make -C src/search MODE=sail check-sail
+
+## Current
 make -C src 
 
 # Perf(Qwen3-0.6B, 4070/910B2)
@@ -72,6 +79,7 @@ make -C src
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + Graph + continuous batching + TP=1 | 1 | 2.2.0 | 3/10 | 175.46 | 34.28 | 2918.1 | 29.17 | 29.0 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + MLP SiLUAndMul 融合 + Graph + continuous batching + TP=1 | 1 | 2.2.0 | 3/10 | 167.39 | 33.99 | 3058.8 | 29.42 | 29.2 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + MLP SiLUAndMul 融合 + GDN CausalConv1d 融合 + Graph + continuous batching + TP=1 | 1 | 2.2.0 | 3/10 | 149.71 | 33.14 | 3420.1 | 30.18 | 30.0 |
+| 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + MLP SiLUAndMul 融合 + GDN CausalConv1d 融合 + DeepGEMM BF16 预编译 + Graph + continuous batching + TP=1 | 1 | 2.2.0 | 3/10 | 105.60 | 30.46 | 4848.3 | 32.83 | 32.7 |
 | 2026-12-21 | Qwen3.8-27B | vLLM 0.35.0 + vLLM-SAIL 0.35.0rc2 | FlashAttention 3 + PLA + DeepGEMM + Graph + continuous batching + TP=1 | 1 | 2.2.0 | 3/10 | 99.12 | 26.89 | 5165.6 | 37.19 | 37.0 |
 | 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + Graph + continuous batching + TP=1 | 4 | 2.2.0 | 3/10 | 5965.78 | 66.99 | 85.8 | 14.93 | 50.9 |
 | 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + Graph + continuous batching + TP=1 | 4 | 2.2.0 | 3/10 | 652.48 | 53.57 | 784.7 | 18.67 | 73.1 |
@@ -80,6 +88,7 @@ make -C src
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + Graph + continuous batching + TP=1 | 4 | 2.2.0 | 3/10 | 579.01 | 37.40 | 884.3 | 26.74 | 104.1 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + MLP SiLUAndMul 融合 + Graph + continuous batching + TP=1 | 4 | 2.2.0 | 3/10 | 525.88 | 36.81 | 973.6 | 27.17 | 105.9 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + MLP SiLUAndMul 融合 + GDN CausalConv1d 融合 + Graph + continuous batching + TP=1 | 4 | 2.2.0 | 3/10 | 470.30 | 34.88 | 1088.7 | 28.67 | 112.1 |
+| 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + MLP SiLUAndMul 融合 + GDN CausalConv1d 融合 + DeepGEMM BF16 预编译 + Graph + continuous batching + TP=1 | 4 | 2.2.0 | 3/10 | 418.60 | 32.11 | 1223.1 | 31.14 | 121.7 |
 | 2026-12-21 | Qwen3.8-27B | vLLM 0.35.0 + vLLM-SAIL 0.35.0rc2 | FlashAttention 3 + PLA + DeepGEMM + Graph + continuous batching + TP=1 | 4 | 2.2.0 | 3/10 | 392.56 | 27.88 | 1304.3 | 35.87 | 139.9 |
 | 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + Graph + continuous batching + TP=1 | 8 | 2.2.0 | 3/10 | 10724.17 | 88.40 | 47.7 | 11.31 | 73.7 |
 | 2026-12-21 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + Graph + continuous batching + TP=1 | 8 | 2.2.0 | 3/10 | 1144.33 | 67.06 | 447.4 | 14.91 | 115.7 |
@@ -88,6 +97,7 @@ make -C src
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + Graph + continuous batching + TP=1 | 8 | 2.2.0 | 3/10 | 1028.97 | 38.25 | 497.6 | 26.14 | 199.2 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + MLP SiLUAndMul 融合 + Graph + continuous batching + TP=1 | 8 | 2.2.0 | 3/10 | 966.37 | 37.70 | 529.8 | 26.53 | 202.6 |
 | 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + MLP SiLUAndMul 融合 + GDN CausalConv1d 融合 + Graph + continuous batching + TP=1 | 8 | 2.2.0 | 3/10 | 816.31 | 35.54 | 627.2 | 28.14 | 216.0 |
+| 2026-12-22 | Qwen3.8-27B | SmartLLM | QKV + Gate/Up + 残差加法与 RMSNorm 融合 + PLA GDN + FlashAttention 3 + GDN QKVZ + GDN RMSNormGated 融合 + MLP SiLUAndMul 融合 + GDN CausalConv1d 融合 + DeepGEMM BF16 预编译 + Graph + continuous batching + TP=1 | 8 | 2.2.0 | 3/10 | 753.85 | 33.14 | 679.2 | 30.17 | 231.6 |
 | 2026-12-21 | Qwen3.8-27B | vLLM 0.35.0 + vLLM-SAIL 0.35.0rc2 | FlashAttention 3 + PLA + DeepGEMM + Graph + continuous batching + TP=1 | 8 | 2.2.0 | 3/10 | 704.02 | 28.71 | 727.3 | 34.84 | 266.2 |
 
 # Perf(HTTP, SmartLLM / vLLM-ROCm, MI355X(AMD), Qwen3.8-27B, 512/512)

@@ -11,6 +11,7 @@
 #include "kv_cache.h"
 #include "model/qwen3_5/qwen3_5.h"
 #if USE_SAIL
+#include "deepgemm/sail/sail_linear.h"
 #include "model/qwen3_5/qwen3_5_utils.h"
 #endif
 #if USE_NPU
@@ -59,6 +60,21 @@ TEST(Model, Qwen35ModelLayerInputLayer0) {
   ASSERT_TRUE(check_close("out", out, ref, 1e-5, 1e-5));
 }
 
+#if USE_SAIL
+TEST(Model, Qwen35DeepGemmFallback) {
+  torch::NoGradGuard no_grad;
+  const auto opts = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16);
+  // 小模型的投影尺寸不在预编译表里。打包后仍应得到原始 Linear 的结果。
+  Qwen35MLP mlp(64, 128, opts);
+  for (auto& weight : mlp.parameters()) weight.fill_(1);
+  auto x = torch::ones({1, 2, 64}, opts);
+  auto ref = mlp.forward(x);
+  mlp.prepare_fused_weights();
+  ASSERT_TRUE(torch::equal(mlp.forward(x), ref));
+  ASSERT_TRUE(torch::equal(mlp.forward(x), ref));
+}
+#endif
+
 TEST(Model, Qwen35ModelLayerGDN0) {
   std::string content;
   ASSERT_EQ(0, mycommon::file_read("./test_gdn_0.pt", content));
@@ -85,6 +101,25 @@ TEST(Model, Qwen35ModelLayerGDN0) {
   for (auto& param : params) {
     param.value().copy_(weights.at(param.key()).toTensor());
   }
+  ASSERT_EQ(0, mycommon::file_read("./test_gdn_recurrent_state_0.pt", content));
+  auto cached = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end())).toGenericDict();
+  auto hidden = cached.at("input").toTensor();
+#if USE_SAIL
+  // 使用同一层真实权重，对比合并的 QKVZ 投影，覆盖 Prefill 和单 token Decode。
+  const auto options = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16);
+  const auto w = torch::cat({params["in_proj_qkv.weight"], params["in_proj_z.weight"]}, 0).to(options);
+  // test_gdn_0.pt 可能只有一个 token，改用已有的多 token 缓存样本。
+  const auto x = hidden.to(options).contiguous();
+  ASSERT_GT(x.size(1), 1);
+  for (const auto& step : {x, x.narrow(1, 0, 1).contiguous()}) {
+    SCOPED_TRACE(step.size(1));
+    auto actual = smartllm::try_sail_bf16_linear(step, w);
+    ASSERT_TRUE(actual.has_value()) << "QKVZ did not run DeepGEMM";
+    ASSERT_EQ(actual->scalar_type(), torch::kBFloat16);
+    ASSERT_EQ(actual->device(), step.device());
+    ASSERT_TRUE(check_close("deepgemm_qkvz", actual->cpu(), torch::linear(step, w).cpu(), 1.0 / 128, 1e-3));
+  }
+#endif
   auto out = gdn.forward(input);
   ASSERT_EQ(out.scalar_type(), ref.scalar_type());
   // Transformers uses chunked prefill. The recurrent scan can round differently in BF16.
@@ -92,9 +127,6 @@ TEST(Model, Qwen35ModelLayerGDN0) {
   ASSERT_TRUE(check_close("out", out, ref, rtol, 1e-5));
 
   // 复用 27B 第 0 层权重，比较短 Prefill、连续 Decode 和 Transformers 全量结果。
-  ASSERT_EQ(0, mycommon::file_read("./test_gdn_recurrent_state_0.pt", content));
-  auto cached = torch::jit::pickle_load(std::vector<char>(content.begin(), content.end())).toGenericDict();
-  auto hidden = cached.at("input").toTensor();
   torch::Tensor conv_state, recurrent_state;
   auto output = torch::empty_like(hidden);
   for (int64_t start = 0; start < hidden.size(1); ) {

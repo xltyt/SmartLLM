@@ -82,3 +82,15 @@
 [submodule "src/3rd_party/deepgemm/ascend"]
 	path = src/3rd_party/deepgemm/ascend
 	url = https://github.com/deepseek-ai/DeepGEMM-Ascend
+[submodule "src/3rd_party/deepgemm/sail"]
+	path = src/3rd_party/deepgemm/sail/pkg
+	url = https://github.com/t-head/DeepGEMM-for-sail.git
+[submodule "src/3rd_party/torch/sail"]
+	path = src/3rd_party/torch/sail/pkg
+	url = https://github.com/t-head/pytorch-for-sail.git
+[submodule "src/3rd_party/flash-attention-sail"]
+	path = src/3rd_party/flash-attention/sail/pkg
+	url = https://github.com/t-head/flash-attention-for-sail.git
+[submodule "src/3rd_party/pla/sail"]
+	path = src/3rd_party/pla/sail
+	url = https://github.com/t-head/pla.git

@@ -3,6 +3,9 @@
 #include "kv_cache.h"
 #include <algorithm>
 #include <cmath>
+#if USE_SAIL
+#include "deepgemm/sail/sail_linear.h"
+#endif
 #if USE_NPU
 #include <torch_npu/csrc/aten/CustomFunctions.h>
 #endif
@@ -59,6 +62,14 @@ torch::Tensor Qwen35RMSNormGated::forward(const torch::Tensor& x, const torch::T
   auto normed = x_f32 * torch::rsqrt(x_f32.pow(2).mean(-1, true) + _eps);
   auto scaled = _weight * normed.to(x.scalar_type());
   return (scaled * torch::silu(gate.to(torch::kFloat32))).to(x.scalar_type());
+}
+
+// All projections created by make_linear are bias-free.
+static torch::Tensor qwen35_linear(const torch::Tensor& input, const torch::Tensor& weight) {
+#if USE_SAIL
+  if (auto out = smartllm::try_sail_bf16_linear(input, weight)) return *out;
+#endif
+  return torch::linear(input, weight);
 }
 
 static torch::nn::Linear make_linear(int in, int out, const torch::TensorOptions& tensor_options) {
@@ -170,7 +181,8 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   // auto z = in_proj_z->forward(hidden_states).reshape({-1, _head_v_dim});
   torch::Tensor mixed_qkv, z;
   if (_qkvz_weight.defined()) {
-    auto qkvz = torch::linear(hidden_states, _qkvz_weight);
+    // auto qkvz = torch::linear(hidden_states, _qkvz_weight);
+    auto qkvz = qwen35_linear(hidden_states, _qkvz_weight);
     const auto conv_dim = in_proj_qkv->weight.size(0);
     mixed_qkv = qkvz.narrow(-1, 0, conv_dim);
     z = qkvz.narrow(-1, conv_dim, _value_dim);
@@ -210,7 +222,8 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
     // QKVZ 融合前，递推输出与二维 Z 对齐（35ba00c）
     // auto normed = norm->forward(output.reshape({-1, _head_v_dim}), z);
     auto normed = norm->forward(output.reshape_as(z), z);
-    return out_proj->forward(normed.reshape({batch_size, seq_len, _value_dim}));
+    // return out_proj->forward(normed.reshape({batch_size, seq_len, _value_dim}));
+    return qwen35_linear(normed.reshape({batch_size, seq_len, _value_dim}), out_proj->weight);
   };
 #if USE_SAIL_PLA || USE_HIP_AITER_GDN
   // 专用算子直接处理 27B 的分组头。其他配置保留原始递推。
@@ -445,7 +458,8 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
   // auto value = v_proj->forward(hidden_states).view({batch_size, seq_len, -1, _head_dim}).transpose(1, 2);
   torch::Tensor q, k, v;
   if (_qkv_weight.defined()) {
-    auto qkv = torch::linear(hidden_states, _qkv_weight);
+    // auto qkv = torch::linear(hidden_states, _qkv_weight);
+    auto qkv = qwen35_linear(hidden_states, _qkv_weight);
     const auto q_size = q_proj->weight.size(0);
     const auto k_size = k_proj->weight.size(0);
     q = qkv.narrow(-1, 0, q_size);
@@ -493,7 +507,8 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
       query, key, value, _num_key_value_groups, attention_mask, scale);
   }
   attn_output = attn_output.reshape({batch_size, seq_len, -1});
-  return {o_proj->forward(attn_output * gate.sigmoid()), attn_weights};
+  // return {o_proj->forward(attn_output * gate.sigmoid()), attn_weights};
+  return {qwen35_linear(attn_output * gate.sigmoid(), o_proj->weight), attn_weights};
 }
 
 Qwen35MLP::Qwen35MLP(int hidden_size, int intermediate_size, torch::TensorOptions tensor_options) {
@@ -515,13 +530,15 @@ torch::Tensor Qwen35MLP::forward(const torch::Tensor& x) {
     // 只合并 Gate/Up 投影，SiLU 和乘法仍分开执行（fa42153）。
     // auto gate_up = torch::linear(x, _gate_up_weight).chunk(2, -1);
     // return down_proj->forward(torch::silu(gate_up[0]) * gate_up[1]);
-    auto packed = torch::linear(x, _gate_up_weight);
+    // auto packed = torch::linear(x, _gate_up_weight);
+    auto packed = qwen35_linear(x, _gate_up_weight);
 #if USE_SAIL
     // 每行的 Gate 和 Up 各按 8 个元素一组处理，grid.y 对应 token 数。
     if (packed.is_cuda() && packed.is_contiguous() && packed.numel() > 0 && packed.size(-1) % 16 == 0 &&
         packed.numel() / packed.size(-1) <= 65535 &&
         (packed.scalar_type() == torch::kBFloat16 || packed.scalar_type() == torch::kHalf)) {
-      return down_proj->forward(gpu_silu_and_mul(packed));
+      // return down_proj->forward(gpu_silu_and_mul(packed));
+      return qwen35_linear(gpu_silu_and_mul(packed), down_proj->weight);
     }
 #endif
     auto gate_up = packed.chunk(2, -1);
