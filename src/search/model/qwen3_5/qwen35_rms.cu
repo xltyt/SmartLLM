@@ -42,7 +42,6 @@ static __global__ void qwen35_rms_kernel(
   }
 }
 
-#if USE_SAIL
 // 5120 维 Add + RMSNorm：每线程保留 20 个已舍入的残差和，归一化时无需再读 sum。
 template <typename T>
 static __global__ void qwen35_add_rms_5120_kernel(
@@ -69,7 +68,6 @@ static __global__ void qwen35_add_rms_5120_kernel(
     out[base + i * 256] = static_cast<T>(values[i] * inv_rms * scales[i]);
   }
 }
-#endif
 
 torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
                            float eps, torch::Tensor* residual) {
@@ -91,14 +89,12 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
   auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
 #endif
   AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "qwen35_rms_norm", [&] {
-#if USE_SAIL
     if (residual && width == 5120 && sizeof(scalar_t) == 2) {
       qwen35_add_rms_5120_kernel<scalar_t><<<input.numel() / width, 256, 0, stream>>>(
         input.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(), skip.data_ptr<scalar_t>(),
         sum.data_ptr<scalar_t>(), output.data_ptr<scalar_t>(), eps);
       return;
     }
-#endif
     qwen35_rms_kernel<scalar_t><<<input.numel() / width, 256, 0, stream>>>(
       input.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(),
       residual ? skip.data_ptr<scalar_t>() : nullptr, residual ? sum.data_ptr<scalar_t>() : nullptr,
