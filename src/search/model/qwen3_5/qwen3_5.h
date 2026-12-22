@@ -34,6 +34,7 @@ private:
 
 class Qwen35GatedDeltaNet : public torch::nn::Module {
 public:
+  void prepare_fused_weights();
   Qwen35GatedDeltaNet(
     int hidden_size,
     int num_k_heads,
@@ -67,6 +68,7 @@ private:
   int _num_key_value_groups;
   torch::nn::Linear in_proj_qkv{nullptr};
   torch::nn::Linear in_proj_z{nullptr};
+  torch::Tensor _qkvz_weight;
   torch::nn::Linear in_proj_b{nullptr};
   torch::nn::Linear in_proj_a{nullptr};
   torch::nn::Conv1d conv1d{nullptr};

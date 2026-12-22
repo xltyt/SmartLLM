@@ -152,14 +152,25 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
     initial_state = *recurrent_state;
   }
 
-  auto mixed_qkv = in_proj_qkv->forward(hidden_states).transpose(1, 2);
-  auto z = in_proj_z->forward(hidden_states).reshape({-1, _head_v_dim});
+  torch::Tensor mixed_qkv, z;
+  if (_qkvz_weight.defined()) {
+    auto qkvz = torch::linear(hidden_states, _qkvz_weight);
+    const auto conv_dim = in_proj_qkv->weight.size(0);
+    mixed_qkv = qkvz.narrow(-1, 0, conv_dim);
+    z = qkvz.narrow(-1, conv_dim, _value_dim);
+  }
+  else {
+    mixed_qkv = in_proj_qkv->forward(hidden_states);
+    z = in_proj_z->forward(hidden_states);
+  }
+  // 保留 batch 和序列维度，避免展平跨行的 Z 切片时触发拷贝。
+  z = z.view({batch_size, seq_len, -1, _head_v_dim});
   auto b = in_proj_b->forward(hidden_states);
   auto a = in_proj_a->forward(hidden_states);
 
   // Conv State
   // causal_conv1d 输入和输出均为 [batch_size, conv_dim, seq_len]，转置后为 [batch_size, seq_len, conv_dim]。
-  mixed_qkv = causal_conv1d(mixed_qkv, conv_state, padding_mask).transpose(1, 2);
+  mixed_qkv = causal_conv1d(mixed_qkv.transpose(1, 2), conv_state, padding_mask).transpose(1, 2);
 
   //
   auto qkv = mixed_qkv.split_with_sizes({_key_dim, _key_dim, _value_dim}, -1);
@@ -167,7 +178,7 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   auto key = qkv[1].reshape({batch_size, seq_len, -1, _head_k_dim});
   auto value = qkv[2].reshape({batch_size, seq_len, -1, _head_v_dim});
   auto project = [&](const torch::Tensor& output) {
-    auto normed = norm->forward(output.reshape({-1, _head_v_dim}), z);
+    auto normed = norm->forward(output.reshape_as(z), z);
     return out_proj->forward(normed.reshape({batch_size, seq_len, _value_dim}));
   };
 #if USE_SAIL_PLA || USE_HIP_AITER_GDN
@@ -353,6 +364,12 @@ static torch::Tensor pack_projections(std::vector<torch::Tensor> weights) {
     offset += rows;
   }
   return packed;
+}
+
+void Qwen35GatedDeltaNet::prepare_fused_weights() {
+  if (!_qkvz_weight.defined()) {
+    _qkvz_weight = pack_projections({in_proj_qkv->weight, in_proj_z->weight});
+  }
 }
 
 void Qwen35Attention::prepare_fused_weights() {
@@ -966,6 +983,9 @@ void Qwen35ForCausalLM::prepare_fused_weights() {
     auto* layer = module->as<Qwen35DecoderLayer>();
     if (layer->self_attn) {
       layer->self_attn->prepare_fused_weights();
+    }
+    if (layer->linear_attn) {
+      layer->linear_attn->prepare_fused_weights();
     }
     layer->mlp->prepare_fused_weights();
   }
