@@ -45,6 +45,14 @@ public:
   void set_batch_range(int64_t first_slot, int64_t batch_size);
   void reset_slots(int64_t first_slot, int64_t batch_size);
 
+  // 供融合算子直接写入当前槽位。截取有效长度后，头间距仍为预分配容量。
+  std::pair<torch::Tensor, torch::Tensor> layer_view(int layer_idx, int64_t length) {
+    TORCH_CHECK(layer_idx >= 0 && layer_idx < _num_layers, "Invalid KV layer index");
+    TORCH_CHECK(length > 0 && length <= _max_seq_len, "Invalid KV view length");
+    return {_k_cache[layer_idx].narrow(0, _first_slot, _batch_size).narrow(2, 0, length),
+            _v_cache[layer_idx].narrow(0, _first_slot, _batch_size).narrow(2, 0, length)};
+  }
+
   // Single-token decode with a fixed-size read view. Keep context_len fixed
   // across replays and update the contents of the same device position tensor.
   // The caller validates 0 <= position < context_len before capture/replay;

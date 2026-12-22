@@ -1,5 +1,6 @@
 #include "qwen3_5_utils.h"
 #include <c10/core/DeviceGuard.h>
+#include <climits>
 #if USE_HIP
 #include <hip/hip_runtime.h>
 #include <hipcub/block/block_reduce.hpp>
@@ -113,6 +114,89 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
 }
 
 #if USE_SAIL
+// 27B：每个 block 处理一个 token 的一个头。Q 头顺便提取 Gate，K 头同时写入 V。
+template <typename T>
+static __global__ void qwen35_qk_rope_kernel(
+    const T* qkv, const T* qw, const T* kw, float eps, const T* cos, const T* sin,
+    const int64_t* positions, int64_t pos_stride, int seq, bool shared_rope,
+    int64_t length, int64_t head_stride, T* query, T* gate, T* key, T* value) {
+  using Reduce = block_ops::BlockReduce<float, 256>;
+  __shared__ typename Reduce::TempStorage storage;
+  __shared__ float inv_rms, rot[64];
+  const int64_t batch = blockIdx.z, token = blockIdx.x;
+  const int64_t row = batch * seq + token;
+  const int h = blockIdx.y, d = threadIdx.x;
+  const bool is_q = h < 24;
+  const int64_t src = row * 14336 + (is_q ? h * 512 : 12288 + (h - 24) * 256) + d;
+  const float x = float(qkv[src]);
+  const float scale = 1.f + float((is_q ? qw : kw)[d]);
+  const float total = Reduce(storage).Sum(x * x);
+  if (d == 0) inv_rms = rsqrtf(total / 256.f + eps);
+  __syncthreads();
+  T y = static_cast<T>(x * inv_rms * scale);
+  if (d < 64) rot[d] = float(y);
+  __syncthreads();
+  if (d < 64) {
+    // NeoX 配对 0↔32 … 31↔63，保留原 Torch 两次乘法各自的舍入。
+    const int64_t i = (shared_rope ? token : row) * 64 + d;
+    const T a = static_cast<T>(rot[d] * float(cos[i]));
+    const T b = static_cast<T>((d < 32 ? -rot[d + 32] : rot[d - 32]) * float(sin[i]));
+    y = static_cast<T>(float(a) + float(b));
+  }
+  if (is_q) {
+    // 与原路径的 cat 保持相同的 [B,H,S,D] 布局，Gate 按 [B,S,H*D] 写出。
+    query[((batch * 24 + h) * seq + token) * 256 + d] = y;
+    gate[(row * 24 + h) * 256 + d] = qkv[src + 256];
+  } else {
+    // Prefill 追加到有效前缀末尾。Graph 回放时从设备读取每行本次的写入位置。
+    const int64_t pos = positions ? positions[batch * pos_stride] : length - seq + token;
+    if (pos < 0 || pos >= length) return;
+    const int64_t dst = (batch * 4 + h - 24) * head_stride + pos * 256 + d;
+    key[dst] = y;
+    value[dst] = qkv[src + 1024];
+  }
+}
+
+std::pair<torch::Tensor, torch::Tensor> gpu_qk_rmsnorm_rope_gate_cache(
+    const torch::Tensor& qkv, const torch::Tensor& qw, const torch::Tensor& kw, float eps,
+    const torch::Tensor& cos, const torch::Tensor& sin, const torch::Tensor& positions,
+    torch::Tensor& key, torch::Tensor& value) {
+  if (!qkv.is_cuda() || qkv.dim() != 3 || qkv.size(2) != 14336 || !qkv.is_contiguous() ||
+      (qkv.scalar_type() != torch::kBFloat16 && qkv.scalar_type() != torch::kHalf)) return {};
+  const auto batch = qkv.size(0), seq = qkv.size(1);
+  auto matches = [&](const torch::Tensor& t) {
+    return t.device() == qkv.device() && t.scalar_type() == qkv.scalar_type();
+  };
+  if (batch < 1 || batch > 65535 || seq < 1 || seq > INT_MAX || qw.numel() != 256 || kw.numel() != 256 ||
+      cos.dim() != 3 || (cos.size(0) != 1 && cos.size(0) != batch) || cos.size(1) != seq ||
+      cos.size(2) != 64 || sin.sizes() != cos.sizes()) return {};
+  for (const auto* t : {&qw, &kw, &cos, &sin}) {
+    if (!matches(*t) || !t->is_contiguous()) return {};
+  }
+  if (!matches(key) || !matches(value) || key.dim() != 4 || key.size(0) != batch ||
+      key.size(1) != 4 || key.size(2) < seq || key.size(3) != 256 || key.stride(3) != 1 ||
+      key.stride(2) != 256 || key.stride(1) < key.size(2) * 256 || key.stride(0) != 4 * key.stride(1) ||
+      value.sizes() != key.sizes() || value.strides() != key.strides()) return {};
+  if (positions.defined() && (seq != 1 || positions.dim() != 1 || positions.device() != qkv.device() ||
+      positions.scalar_type() != torch::kInt64 || (positions.numel() != 1 && positions.numel() != batch))) return {};
+  const c10::DeviceGuard guard(qkv.device());
+  auto query = torch::empty({batch, 24, seq, 256}, qkv.options());
+  auto gate = torch::empty({batch, seq, 6144}, qkv.options());
+  auto stream = c10::cuda::getCurrentCUDAStream(qkv.get_device()).stream();
+  const dim3 grid(seq, 28, batch);
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(qkv.scalar_type(), "qwen35_qk_rope", [&] {
+    qwen35_qk_rope_kernel<scalar_t><<<grid, 256, 0, stream>>>(
+      qkv.data_ptr<scalar_t>(), qw.data_ptr<scalar_t>(), kw.data_ptr<scalar_t>(), eps,
+      cos.data_ptr<scalar_t>(), sin.data_ptr<scalar_t>(),
+      positions.defined() ? positions.data_ptr<int64_t>() : nullptr,
+      positions.defined() && positions.numel() > 1 ? positions.stride(0) : 0,
+      seq, cos.size(0) == 1, key.size(2), key.stride(1), query.data_ptr<scalar_t>(),
+      gate.data_ptr<scalar_t>(), key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>());
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {query, gate};
+}
+
 // GDN RMSNormGated 融合前，以下 Torch 实现仍用于 Qwen35RMSNormGated::forward 的回退路径（4a2d19a）
 // auto x_f32 = x.to(torch::kFloat32);
 // auto normed = x_f32 * torch::rsqrt(x_f32.pow(2).mean(-1, true) + _eps);

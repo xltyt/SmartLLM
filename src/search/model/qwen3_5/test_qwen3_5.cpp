@@ -336,6 +336,39 @@ TEST(Model, Qwen35ModelLayerAttn3Cache) {
     ASSERT_TRUE(check_close("cached_attn_weights", scores, ref_weights, 1e-5, 1e-5));
     start = end;
   }
+#if USE_SAIL
+  // 复用第 3 层权重和位置，逐元素检查融合后的 Q、Gate 和实际写入的 K/V。
+  const auto opts = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16);
+  auto w = [&](const char* name) { return weights.at(name).toTensor().to(opts); };
+  auto qkv = torch::linear(hidden_states.to(opts), torch::cat({w("q_proj.weight"), w("k_proj.weight"), w("v_proj.weight")}));
+  auto qw = w("q_norm.weight"), kw = w("k_norm.weight");
+  const float eps = data.at("eps").toDouble();
+  auto c = cos.to(opts), s = sin.to(opts);
+  auto reference = [&](torch::Tensor x, torch::Tensor weight) {
+    auto y = gpu_rms_norm(x, weight, eps);
+    auto halves = y.narrow(-1, 0, 64).chunk(2, -1);
+    auto rotated = torch::cat({-halves[1], halves[0]}, -1);
+    return torch::cat({y.narrow(-1, 0, 64) * c.unsqueeze(2) + rotated * s.unsqueeze(2),
+                       y.slice(-1, 64)}, -1).transpose(1, 2);
+  };
+  KVCache device_cache(1, 1, num_kv_heads, head_dim, seq_len + 1, torch::kBFloat16, opts.device());
+  auto [key, value] = device_cache.layer_view(0, seq_len);
+  auto [query, gate] = gpu_qk_rmsnorm_rope_gate_cache(qkv, qw, kw, eps, c, s, {}, key, value);
+  ASSERT_TRUE(query.defined());
+  auto qg = qkv.narrow(-1, 0, 12288).view({1, seq_len, 24, 512}).chunk(2, -1);
+  ASSERT_TRUE(torch::equal(query, reference(qg[0], qw)));
+  ASSERT_TRUE(torch::equal(gate, qg[1].reshape_as(gate)));
+  // 擦掉中间一个位置，再用单 token Decode 写回。其余位置应保持原值。
+  key.select(2, 1).zero_();
+  value.select(2, 1).zero_();
+  auto [q1, g1] = gpu_qk_rmsnorm_rope_gate_cache(
+    qkv.narrow(1, 1, 1), qw, kw, eps, c.narrow(1, 1, 1), s.narrow(1, 1, 1),
+    torch::ones({1}, opts.dtype(torch::kInt64)), key, value);
+  ASSERT_TRUE(torch::equal(q1, query.narrow(2, 1, 1)));
+  ASSERT_TRUE(torch::equal(g1, gate.narrow(1, 1, 1)));
+  ASSERT_TRUE(torch::equal(key, reference(qkv.narrow(-1, 12288, 1024).view({1, seq_len, 4, 256}), kw)));
+  ASSERT_TRUE(torch::equal(value, qkv.slice(-1, 13312).view({1, seq_len, 4, 256}).transpose(1, 2)));
+#endif
 }
 
 TEST(Model, Qwen35AttentionCacheIndices) {

@@ -85,3 +85,4 @@
 | 2026-12-23 | qwen3.8: GDN CausalConv1d 融合 |
 | 2026-12-23 | qwen3.8: 使用DeepGEMM |
 | 2026-12-23 | qwen3.8: Add+RMSNorm融合 |
+| 2026-12-23 | qwen3.8: qk norm+rope+gate+kv融合 |

@@ -462,6 +462,22 @@ std::tuple<torch::Tensor, torch::Tensor> Qwen35Attention::forward(
     auto qkv = qwen35_linear(hidden_states, _qkv_weight);
     const auto q_size = q_proj->weight.size(0);
     const auto k_size = k_proj->weight.size(0);
+#if USE_SAIL && USE_QWEN35_FA
+    // 仅对 27B 的打包投影直接写 KV，其他布局继续走下方原实现。
+    if (flash && _kv_cache && _head_dim == 256 && q_size == 12288 && k_size == 1024 &&
+        start_pos >= 0 && (!decode_context || decode_context->positions.defined())) {
+      const auto& [cos, sin] = position_embeddings;
+      auto [key, value] = _kv_cache->layer_view(
+        _kv_cache_idx, decode_context ? decode_context->context_len : start_pos + seq_len);
+      auto [query, gate] = gpu_qk_rmsnorm_rope_gate_cache(
+        qkv, q_norm->weight(), k_norm->weight(), q_norm->eps(), cos, sin,
+        decode_context ? decode_context->positions : torch::Tensor(), key, value);
+      if (query.defined()) {
+        auto out = flash_attention_forward(query, key, value, *flash, std::pow(_head_dim, -0.5));
+        return {qwen35_linear(out.reshape_as(gate) * gate.sigmoid(), o_proj->weight), torch::Tensor()};
+      }
+    }
+#endif
     q = qkv.narrow(-1, 0, q_size);
     k = qkv.narrow(-1, q_size, k_size);
     v = qkv.narrow(-1, q_size + k_size, v_proj->weight.size(0));

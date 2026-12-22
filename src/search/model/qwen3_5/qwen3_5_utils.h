@@ -12,6 +12,12 @@ torch::Tensor gpu_rms_norm(const torch::Tensor& x, const torch::Tensor& weight,
 #endif
 
 #if USE_SAIL
+// 输入每行 [24 × (Q, Gate), 4 × K, 4 × V]，返回 Q 和原始 Gate，直接更新 KV。
+// 不支持的布局返回未定义的张量，不修改缓存。
+std::pair<torch::Tensor, torch::Tensor> gpu_qk_rmsnorm_rope_gate_cache(
+  const torch::Tensor& qkv, const torch::Tensor& qw, const torch::Tensor& kw, float eps,
+  const torch::Tensor& cos, const torch::Tensor& sin, const torch::Tensor& positions,
+  torch::Tensor& key, torch::Tensor& value);
 torch::Tensor gpu_rms_norm_gated(const torch::Tensor& x, const torch::Tensor& gate,
                                  const torch::Tensor& weight, float eps);
 torch::Tensor gpu_silu_and_mul(const torch::Tensor& gate_up);

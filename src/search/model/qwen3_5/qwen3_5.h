@@ -13,6 +13,8 @@ public:
   Qwen35RMSNorm(int hidden_size, float eps, torch::TensorOptions tensor_options);
   // 传入 residual 时融合残差加法，并返回归一化前的和给下一层。
   torch::Tensor forward(const torch::Tensor& x, torch::Tensor* residual = nullptr);
+  const torch::Tensor& weight() const { return _weight; }
+  float eps() const { return _eps; }
 
 private:
 #if USE_NPU
