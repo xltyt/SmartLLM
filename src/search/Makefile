@@ -116,7 +116,7 @@ else ifeq ($(MODE),hip)
   TORCH_INCLUDE = -I$(ROCM_HOME)/include
   ifneq ($(HIP_STATIC),)
     FA_LIB ?= $(THIRD_DIR)/flash-attention/hip/2.16/lib/libfa2_hip.a
-    CFLAGS += -DUSE_QWEN35_FA=1 -DC10_USE_GLOG=
+    CFLAGS += -DUSE_QWEN35_FA=1 -DUSE_HIPBLASLT=1 -DC10_USE_GLOG=
     TORCH_LIB = -Wl,--start-group $(FA_LIB)
     TORCH_LIB += -Wl,--whole-archive $(addprefix $(TORCH_ROOT)/lib/lib,torch.a torch_cpu.a torch_hip.a c10_hip.a) -Wl,--no-whole-archive
     TORCH_LIB += $(addprefix $(TORCH_ROOT)/lib/lib,c10.a cpuinfo.a)
@@ -389,6 +389,7 @@ test: \
 	$(TEST_DIR)/$(TEST_TOKEN_MODULE_NAME)
 
 ifneq ($(HIP_STATIC),)
+  $(OBJS_DIR)/model/qwen3_5/qwen3_5.o $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o: model/qwen3_5/deepgemm/hip/hip_linear.h
   HIP_TESTS := $(addprefix $(TEST_DIR)/,test_layers_hip test_module_utils_hip test_model_qwen3_hip \
                test_model_qwen3_5_hip test_gdn_hip test_runner_hip test_kv_cache_hip test_graph_hip test_token_hip)
   $(BINS) $(HIP_TESTS): .EXTRA_PREREQS := $(wildcard $(HIP_ARCHIVES))

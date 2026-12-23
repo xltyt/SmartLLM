@@ -12,6 +12,8 @@
 #include "model/qwen3_5/qwen3_5.h"
 #if USE_SAIL
 #include "deepgemm/sail/sail_linear.h"
+#elif USE_HIPBLASLT
+#include "deepgemm/hip/hip_linear.h"
 #endif
 #if USE_HIP || USE_SAIL
 #include "model/qwen3_5/qwen3_5_utils.h"
@@ -20,6 +22,21 @@
 #include <torch_npu/torch_npu.h>
 
 static bool npu_initialized = false;
+#endif
+
+#if USE_HIPBLASLT
+TEST(Model, Qwen35HipBlasLt) {
+  torch::NoGradGuard no_grad;
+  auto opts = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16);
+  auto x = torch::randn({8, 1, 5120}, opts);
+  auto w = torch::randn({16384, 5120}, opts);
+  EXPECT_FALSE(smartllm::try_hip_bf16_linear(x.narrow(0, 0, 4), w));
+  EXPECT_FALSE(smartllm::try_hip_bf16_linear(x, w.narrow(0, 0, 96)));
+  EXPECT_FALSE(smartllm::try_hip_bf16_linear(x, torch::empty({5120, 16384}, opts).t()));
+  auto out = smartllm::try_hip_bf16_linear(x, w);
+  if (!out) GTEST_SKIP() << "No compatible MI355X hipBLASLt solution";
+  ASSERT_TRUE(torch::equal(*out, torch::linear(x, w)));
+}
 #endif
 
 TEST(Model, Qwen35ModelEmb) {

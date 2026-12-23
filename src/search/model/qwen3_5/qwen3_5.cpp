@@ -5,6 +5,8 @@
 #include <cmath>
 #if USE_SAIL
 #include "deepgemm/sail/sail_linear.h"
+#elif USE_HIPBLASLT
+#include "deepgemm/hip/hip_linear.h"
 #endif
 #if USE_NPU
 #include <torch_npu/csrc/aten/CustomFunctions.h>
@@ -68,6 +70,8 @@ torch::Tensor Qwen35RMSNormGated::forward(const torch::Tensor& x, const torch::T
 static torch::Tensor qwen35_linear(const torch::Tensor& input, const torch::Tensor& weight) {
 #if USE_SAIL
   if (auto out = smartllm::try_sail_bf16_linear(input, weight)) return *out;
+#elif USE_HIPBLASLT
+  if (auto out = smartllm::try_hip_bf16_linear(input, weight)) return *out;
 #endif
   return torch::linear(input, weight);
 }
