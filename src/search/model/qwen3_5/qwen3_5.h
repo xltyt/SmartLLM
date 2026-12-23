@@ -72,6 +72,9 @@ private:
   torch::nn::Linear in_proj_z{nullptr};
   torch::Tensor _qkvz_weight;
   torch::Tensor _ab_weight;
+#if USE_SAIL
+  torch::Tensor _qkvzab_weight;
+#endif
   torch::nn::Linear in_proj_b{nullptr};
   torch::nn::Linear in_proj_a{nullptr};
   torch::nn::Conv1d conv1d{nullptr};

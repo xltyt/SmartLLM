@@ -138,6 +138,20 @@ TEST(Model, Qwen35ModelLayerGDN0) {
     ASSERT_EQ(actual->device(), step.device());
     ASSERT_TRUE(check_close("deepgemm_qkvz", actual->cpu(), torch::linear(step, w).cpu(), 1.0 / 128, 1e-3));
   }
+  // 真实权重，单独检查末尾 96 列，避免 QKVZ 的大张量掩盖 A/B 错位。
+  auto ab = torch::cat({params["in_proj_a.weight"], params["in_proj_b.weight"]}, 0).to(options);
+  auto packed = torch::cat({w, ab}, 0);
+  auto rows = x.reshape({-1, 5120}).repeat({16, 1});
+  for (int batch : {1, 4, 8, 16}) {
+    SCOPED_TRACE(batch);
+    auto step = rows.narrow(0, 0, batch).unsqueeze(1);
+    auto actual = smartllm::try_sail_bf16_linear(step, packed);
+    auto qkvz = smartllm::try_sail_bf16_linear(step, w);
+    ASSERT_TRUE(actual && qkvz);
+    ASSERT_TRUE(torch::equal(actual->narrow(-1, 0, w.size(0)), *qkvz));
+    auto tail = actual->narrow(-1, w.size(0), ab.size(0));
+    ASSERT_TRUE(check_close("deepgemm_ab", tail.cpu(), torch::linear(step, ab).cpu(), 1.0 / 128, 1e-3));
+  }
 #endif
   auto out = gdn.forward(input);
   ASSERT_EQ(out.scalar_type(), ref.scalar_type());
@@ -226,7 +240,7 @@ TEST(Model, Qwen35ModelLayerGDN0PackedAB) {
   auto run = [&] {
     torch::Tensor conv, state;
     auto prefill = gdn.forward(input.narrow(1, 0, 4), &conv, &state);
-    auto step = gdn.forward(input.narrow(1, 4, 1), &conv, &state);
+    auto step = gdn.forward(input.narrow(1, 4, 1).contiguous(), &conv, &state);
     return std::vector<torch::Tensor>{prefill, step, state};
   };
   auto ref = run();

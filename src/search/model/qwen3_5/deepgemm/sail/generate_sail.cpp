@@ -13,10 +13,11 @@ int main() {
   std::map<Tile, int> ids;
   struct Plan { int n, k, last_m, blocks, id; };
   std::vector<Plan> plans;
-  // QKVZ、GDN/Attention 输出、打包的 QKV、Gate/Up、Down。每项为 (N, K)。
+  // QKVZ、GDN/Attention 输出、打包的 QKV、Gate/Up、Down、Decode QKVZAB。每项为 (N, K)。
   for (auto [n, k] : {std::pair{16384, 5120}, {5120, 6144}, {14336, 5120},
-                      {34816, 5120}, {5120, 17408}}) {
-    for (int m = 1; m <= 65536; ++m) {
+                      {34816, 5120}, {5120, 17408}, {16480, 5120}}) {
+    const int max_m = n == 16480 ? 16 : 65536;
+    for (int m = 1; m <= max_m; ++m) {
       auto [sms, bm, bn, bk, wm, wn, wk, stages] = deep_gemm_adaptive::get_adaptive_configs(m, n, k, cu);
       // 对齐上游 bf16_gemm_impl 的 shared memory、驻留 block 数和调度策略。
       int smem = 2 * std::max(bm * bn, stages * (bm + bn) * bk);

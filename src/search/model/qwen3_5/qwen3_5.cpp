@@ -183,10 +183,21 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   // GDN QKVZ 融合前，QKV 和 Z 分别投影，Z 展平为二维（35ba00c）
   // auto mixed_qkv = in_proj_qkv->forward(hidden_states).transpose(1, 2);
   // auto z = in_proj_z->forward(hidden_states).reshape({-1, _head_v_dim});
-  torch::Tensor mixed_qkv, z;
+  const bool decode = seq_len == 1 && initial_state && !padding_mask;
+  torch::Tensor mixed_qkv, z, ab;
   if (_qkvz_weight.defined()) {
     // auto qkvz = torch::linear(hidden_states, _qkvz_weight);
-    auto qkvz = qwen35_linear(hidden_states, _qkvz_weight);
+    torch::Tensor qkvz;
+#if USE_SAIL
+    // 仅小批量 Decode 合并 A/B。未命中 DeepGEMM 时沿用两次投影。
+    if (decode && batch_size <= 16 && _qkvzab_weight.defined()) {
+      if (auto packed = smartllm::try_sail_bf16_linear(hidden_states, _qkvzab_weight)) {
+        qkvz = packed->narrow(-1, 0, _qkvz_weight.size(0));
+        ab = packed->narrow(-1, _qkvz_weight.size(0), _ab_weight.size(0));
+      }
+    }
+#endif
+    if (!qkvz.defined()) qkvz = qwen35_linear(hidden_states, _qkvz_weight);
     const auto conv_dim = in_proj_qkv->weight.size(0);
     mixed_qkv = qkvz.narrow(-1, 0, conv_dim);
     z = qkvz.narrow(-1, conv_dim, _value_dim);
@@ -201,10 +212,10 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
   // auto a = in_proj_a->forward(hidden_states);
   torch::Tensor a, b;
   if (_ab_weight.defined()) {
-    auto ab = torch::linear(hidden_states, _ab_weight);
+    if (!ab.defined()) ab = torch::linear(hidden_states, _ab_weight);
     const auto heads = in_proj_a->weight.size(0);
     // PLA 和 AITER Decode 需要连续的 A/B。多行时一次转排，单行和 Prefill 只取视图。
-    if (seq_len == 1 && initial_state && !padding_mask) {
+    if (decode) {
       auto planes = ab.view({batch_size, 2, heads}).transpose(0, 1).contiguous();
       a = planes[0].unsqueeze(1);
       b = planes[1].unsqueeze(1);
@@ -258,7 +269,7 @@ torch::Tensor Qwen35GatedDeltaNet::forward(
     (query.scalar_type() == torch::kBFloat16 || query.scalar_type() == torch::kHalf);
 #endif
   // Decode 接收原始 a/b，在当前槽位视图上直接更新状态。
-  if (use_fused_gdn && seq_len == 1 && initial_state && !padding_mask) {
+  if (use_fused_gdn && decode) {
     return project(gpu_gdn_decode(query, key, value, a, b, A_log, dt_bias, *initial_state));
   }
 #else
@@ -453,6 +464,18 @@ static torch::Tensor pack_projections(std::vector<torch::Tensor> weights) {
 
 void Qwen35GatedDeltaNet::prepare_fused_weights() {
   if (!_qkvz_weight.defined()) {
+#if USE_SAIL
+    const auto& qkv = in_proj_qkv->weight;
+    const auto rows = qkv.size(0) + in_proj_z->weight.size(0);
+    if (qkv.is_cuda() && qkv.scalar_type() == torch::kBFloat16 && qkv.size(1) == 5120 &&
+        rows == 16384 && in_proj_a->weight.size(0) == 48) {
+      // Prefill 和 Decode 共用一份存储，保留原参数名及 QKVZ、AB 两个连续权重视图。
+      _qkvzab_weight = pack_projections({qkv, in_proj_z->weight, in_proj_a->weight, in_proj_b->weight});
+      _qkvz_weight = _qkvzab_weight.narrow(0, 0, rows);
+      _ab_weight = _qkvzab_weight.narrow(0, rows, _qkvzab_weight.size(0) - rows);
+      return;
+    }
+#endif
     _qkvz_weight = pack_projections({in_proj_qkv->weight, in_proj_z->weight});
 #if USE_HIP || USE_SAIL
     if (in_proj_a->weight.is_cuda()) {
