@@ -1,6 +1,7 @@
 #ifndef _ENGINE_H
 #define _ENGINE_H
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <cstdint>
@@ -33,7 +34,8 @@ public:
   };
   // Return false when the consumer disconnects, to stop generation.
   using TokenCallback = std::function<bool(const std::string&)>;
-  // Called once on the inference thread for each accepted job; error is null on success.
+  // Generation callbacks run on the output thread. Control callbacks run on
+  // the inference thread. Each accepted job completes once.
   // Callbacks may run before submission returns and must not block on other jobs.
   using CompletionCallback = std::function<void(const Result&, std::exception_ptr)>;
 
@@ -66,13 +68,25 @@ private:
     std::vector<int64_t> prompt_ids;
     TokenCallback on_token;
     CompletionCallback on_done;
-    // Inference-thread state; queue membership determines the execution phase.
-    Result result;
-    std::string pending;
+    // Only the inference thread updates the slot and next model input.
     int slot_id = -1;
     int64_t token = 0;
     int64_t position = 0;
+    int generated = 0;
+    // After admission, only the output thread updates the response.
+    Result result;
+    std::string pending;
+    std::atomic<bool> finished{false};
   };
+  struct Output {
+    std::shared_ptr<Job> job;
+    int64_t token;
+    bool eos;
+    std::exception_ptr error;
+  };
+  void enqueue_output(Output output);
+  void run_output();
+  void emit_output(Output output);
   void submit(const std::shared_ptr<Job>& job);
   void log_stats(int64_t kv_capacity);
   void generate(
@@ -112,6 +126,12 @@ private:
   std::queue<std::shared_ptr<Job>> _prefill;
   // Inference thread only: requests whose prefill has completed.
   std::deque<std::shared_ptr<Job>> _decode;
+  // Guarded by _mutex. The front remains queued until its callbacks finish.
+  const size_t _output_capacity;
+  std::queue<Output> _outputs;
+  std::condition_variable _output_condition;
+  bool _output_stopping = false;
+  std::thread _output_thread;
   bool _stopping = false;
   std::thread _thread;
   std::thread _stats_thread;

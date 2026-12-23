@@ -143,7 +143,8 @@ Engine::Engine(
   const std::string& tp_devices,
   int load_threads
   ) : 
-  _max_seq_len(max_seq_len) {
+  _max_seq_len(max_seq_len),
+  _output_capacity(2 * static_cast<size_t>(max_batch_size)) {
 
   if (max_batch_size <= 0) {
     throw std::invalid_argument("max_batch_size must be positive");
@@ -186,6 +187,7 @@ Engine::Engine(
   try {
     initialized.get();
     _stats_thread = std::thread(&Engine::log_stats, this, static_cast<int64_t>(max_seq_len) * max_batch_size);
+    _output_thread = std::thread(&Engine::run_output, this);
   }
   catch (...) {
     {
@@ -193,7 +195,9 @@ Engine::Engine(
       _stopping = true;
     }
     _condition.notify_one();
+    _stats_condition.notify_one();
     _thread.join();
+    if (_stats_thread.joinable()) _stats_thread.join();
     throw;
   }
 }
@@ -206,6 +210,13 @@ Engine::~Engine() {
   _condition.notify_one();
   _stats_condition.notify_one();
   _thread.join();
+  // The producer has stopped. Drain outstanding callbacks before teardown.
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _output_stopping = true;
+  }
+  _output_condition.notify_one();
+  _output_thread.join();
   _stats_thread.join();
 }
 
@@ -386,6 +397,7 @@ void Engine::run(
         if (!_prefill.empty() && _prefill.front()->type != Job::Type::Generate) {
           // A control command waits for decode to drain and blocks later jobs.
           if (_decode.empty()) {
+            _output_condition.wait(lock, [this] { return _outputs.empty(); });
             control_job = _prefill.front();
             _prefill.pop();
           }
@@ -501,6 +513,86 @@ void Engine::run(
 #endif
 }
 
+void Engine::enqueue_output(Output output) {
+  std::unique_lock<std::mutex> lock(_mutex);
+  _output_condition.wait(lock, [this] { return _outputs.size() < _output_capacity; });
+  const bool wake = _outputs.empty();
+  _outputs.push(std::move(output));
+  lock.unlock();
+  if (wake) _output_condition.notify_one();
+}
+
+void Engine::run_output() {
+  LOG(INFO) << "Engine output thread started";
+  std::unique_lock<std::mutex> lock(_mutex);
+  while (true) {
+    _output_condition.wait(lock, [this] { return _output_stopping || !_outputs.empty(); });
+    if (_outputs.empty()) return;
+    auto output = std::move(_outputs.front());
+    lock.unlock();
+    emit_output(std::move(output));
+    lock.lock();
+    const bool was_full = _outputs.size() == _output_capacity;
+    _outputs.pop();
+    if (_outputs.empty() || was_full) {
+      _output_condition.notify_one();
+    }
+  }
+}
+
+void Engine::emit_output(Output output) {
+  const auto& job = output.job;
+  if (job->finished) return;  // A previous callback cancelled this request.
+  auto& result = job->result;
+  if (!output.error) {
+    ++result.completion_tokens;
+    try {
+      if (output.eos) {
+        result.finish_reason = "stop";
+      }
+      else {
+        job->pending += _tokenizer->decode({static_cast<size_t>(output.token)});
+        auto text = take_text(job->pending, false);
+        result.text += text;
+        if (!text.empty() && job->on_token && !job->on_token(text)) {
+          result.finish_reason = "cancelled";
+        }
+        else if (result.completion_tokens < job->request.max_tokens) {
+          return;
+        }
+      }
+      if (result.finish_reason != "cancelled") {
+        auto text = take_text(job->pending, true);
+        result.text += text;
+        if (!text.empty() && job->on_token && !job->on_token(text)) {
+          result.finish_reason = "cancelled";
+        }
+      }
+    }
+    catch (...) {
+      output.error = std::current_exception();
+    }
+  }
+  job->finished = true;
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    --_stats.running;
+    if (_stats.running == 0) {
+      _stats.kv_tokens = 0;
+    }
+    _stats.had_request = true;
+  }
+  try {
+    job->on_done(result, output.error);
+  }
+  catch (const std::exception& callback_error) {
+    LOG(ERROR) << "Engine completion callback: " << callback_error.what();
+  }
+  catch (...) {
+    LOG(ERROR) << "Engine completion callback: unknown exception";
+  }
+}
+
 void Engine::generate(
   Runner& runner,
   QwenToken& tokenizer,
@@ -509,74 +601,22 @@ void Engine::generate(
   ) {
   uint64_t generated = 0;
   uint64_t prompt_tokens = 0;
-  auto complete = [this](const std::shared_ptr<Job>& job, std::exception_ptr error) {
-    {
-      std::lock_guard<std::mutex> lock(_mutex);
-      --_stats.running;
-      if (_stats.running == 0) {
-        _stats.kv_tokens = 0;
-      }
-      _stats.had_request = true;
-    }
-    try {
-      job->on_done(job->result, error);
-    }
-    catch (const std::exception& callback_error) {
-      LOG(ERROR) << "Engine completion callback: " << callback_error.what();
-    }
-    catch (...) {
-      LOG(ERROR) << "Engine completion callback: unknown exception";
-    }
-  };
-
-  // A surviving request keeps its last token and position for the next decode.
   auto process_token = [&](const std::shared_ptr<Job>& job, int64_t token) {
-    ++job->result.completion_tokens;
+    if (job->finished) return false;
     ++generated;
-    bool finished = false;
-    std::exception_ptr error;
-    try {
-      if (!job->request.ignore_eos && tokenizer.is_eos(token)) {
-        job->result.finish_reason = "stop";
-        finished = true;
-      }
-      else {
-        job->pending += tokenizer.decode({static_cast<size_t>(token)});
-        auto text = take_text(job->pending, false);
-        job->result.text += text;
-        if (!text.empty() && job->on_token && !job->on_token(text)) {
-          job->result.finish_reason = "cancelled";
-          finished = true;
-        }
-      }
-      if (job->result.completion_tokens == job->request.max_tokens) {
-        finished = true;
-      }
-      if (finished) {
-        if (job->result.finish_reason != "cancelled") {
-          auto text = take_text(job->pending, true);
-          job->result.text += text;
-          if (!text.empty() && job->on_token && !job->on_token(text)) {
-            job->result.finish_reason = "cancelled";
-          }
-        }
-      }
-      else {
-        job->token = token;
-        job->position = job->result.prompt_tokens + job->result.completion_tokens - 1;
-      }
-    }
-    catch (...) {
-      finished = true;
-      error = std::current_exception();
-    }
-    if (finished) {
-      complete(job, error);
-    }
-    return !finished;
+    ++job->generated;
+    job->token = token;
+    ++job->position;
+    const bool eos = !job->request.ignore_eos && tokenizer.is_eos(token);
+    enqueue_output({job, token, eos, nullptr});
+    return !eos && job->generated < job->request.max_tokens;
   };
 
   try {
+    // An output callback may have cancelled a job since the last decode.
+    _decode.erase(std::remove_if(_decode.begin(), _decode.end(), [](const auto& job) {
+      return job->finished.load();
+    }), _decode.end());
     if (!prefill_jobs.empty()) {
       // Assign free KV slots to this prefill batch, preserving every decode slot.
       std::vector<bool> occupied(max_batch_size, false);
@@ -592,6 +632,7 @@ void Engine::generate(
         job->slot_id = slot;
         occupied[slot++] = true;
         job->result.prompt_tokens = job->prompt_ids.size();
+        job->position = job->result.prompt_tokens - 1;
         job->result.finish_reason = "length";
       }
 
@@ -617,7 +658,7 @@ void Engine::generate(
             if (process_token(job, ids[i - first])) {
               _decode.push_back(job);
             }
-            // Ownership transfers to decode, or the request has already finished.
+            // The output queue retains the job even if decode is already done.
             prefill_jobs[i].reset();
           }
         }
@@ -625,7 +666,7 @@ void Engine::generate(
           auto error = std::current_exception();
           for (size_t i = first; i < end; ++i) {
             if (prefill_jobs[i]) {
-              complete(prefill_jobs[i], error);
+              enqueue_output({prefill_jobs[i], 0, false, error});
               prefill_jobs[i].reset();
             }
           }
@@ -664,11 +705,11 @@ void Engine::generate(
     auto error = std::current_exception();
     for (const auto& job : prefill_jobs) {
       if (job) {
-        complete(job, error);
+        enqueue_output({job, 0, false, error});
       }
     }
     for (const auto& job : _decode) {
-      complete(job, error);
+      enqueue_output({job, 0, false, error});
     }
     _decode.clear();
   }
