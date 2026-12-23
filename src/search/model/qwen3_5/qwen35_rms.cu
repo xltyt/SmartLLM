@@ -45,7 +45,8 @@ static __global__ void qwen35_rms_kernel(
 // 5120 维 Add + RMSNorm：每线程保留 20 个已舍入的残差和，归一化时无需再读 sum。
 template <typename T>
 static __global__ void qwen35_add_rms_5120_kernel(
-    const T* x, const T* weight, const T* skip, T* __restrict__ sum, T* __restrict__ out, float eps) {
+    const T* __restrict__ x, const T* __restrict__ weight, const T* __restrict__ skip,
+    T* __restrict__ sum, T* __restrict__ out, float eps) {
   using Reduce = block_ops::BlockReduce<float, 256>;
   __shared__ typename Reduce::TempStorage storage;
   __shared__ float inv_rms;

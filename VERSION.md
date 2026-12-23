@@ -89,3 +89,4 @@
 | 2026-12-24 | qwen3.8: gdn a/b融合 |
 | 2026-12-24 | qwen3.8: hipBLASLt gemm(amd) |
 | 2026-12-25 | qwen3.8: qkvzab融合(ppu) |
+| 2026-12-25 | qwen3.8: Add+RMSNorm改为__restrict__(ppu) |
