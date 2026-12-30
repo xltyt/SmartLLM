@@ -81,7 +81,7 @@ ifneq ($(SAIL_MODE),)
   # Keep operator registration objects even when no direct C++ symbol refers to them.
   TORCH_LIB = -Wl,--start-group $(PLA_LIB)
   TORCH_LIB += -Wl,--whole-archive $(FA_LIB) $(addprefix $(TORCH_ROOT)/lib/lib,torch.a torch_cpu.a torch_cuda.a c10_cuda.a) -Wl,--no-whole-archive
-  TORCH_LIB += $(addprefix $(TORCH_ROOT)/lib/lib,c10.a cpuinfo.a)
+  TORCH_LIB += $(addprefix $(TORCH_ROOT)/lib/lib,c10.a cpuinfo.a dnnl.a)
   TORCH_LIB += $(wildcard $(addprefix $(TORCH_ROOT)/lib/lib,Caffe2_perfkernels_*.a caffe2_protos.a sleef.a fmt.a clog.a pthreadpool.a))
   TORCH_LIB += $(addprefix $(TORCH_ROOT)/lib/lib,onnx.a onnx_proto.a protobuf.a) -Wl,--end-group
   TORCH_LIB += -L$(PPU_SDK)/lib -Wl,-rpath,$(PPU_SDK)/lib -L$(PCCL_LIB_DIR) -Wl,-rpath,$(PCCL_LIB_DIR)
@@ -377,11 +377,13 @@ else ifeq ($(MODE),hip)
   TEST_GRAPH_MODULE_NAME=test_graph_hip
 endif
 
+TEST_MODEL_QWEN3_5_MOE_MODULE_NAME := $(subst test_model_qwen3_5,test_model_qwen3_5_moe,$(TEST_MODEL_QWEN3_5_MODULE_NAME))
 test: \
 	$(TEST_DIR)/$(TEST_LAYERS_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_MODEL_UTILS_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_MODEL_QWEN3_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) \
+	$(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MOE_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_GDN_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME) \
 	$(TEST_DIR)/$(TEST_KV_CACHE_MODULE_NAME) \
@@ -391,7 +393,7 @@ test: \
 ifneq ($(HIP_STATIC),)
   $(OBJS_DIR)/model/qwen3_5/qwen3_5.o $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o: model/qwen3_5/deepgemm/hip/hip_linear.h
   HIP_TESTS := $(addprefix $(TEST_DIR)/,test_layers_hip test_module_utils_hip test_model_qwen3_hip \
-               test_model_qwen3_5_hip test_gdn_hip test_runner_hip test_kv_cache_hip test_graph_hip test_token_hip)
+               test_model_qwen3_5_hip test_model_qwen3_5_moe_hip test_gdn_hip test_runner_hip test_kv_cache_hip test_graph_hip test_token_hip)
   $(BINS) $(HIP_TESTS): .EXTRA_PREREQS := $(wildcard $(HIP_ARCHIVES))
   $(OBJS_DIR)/search.pb.o: | prep
   $(OBJS_DIR)/main.o: $(OBJS_DIR)/search.pb.o
@@ -463,6 +465,16 @@ $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) : \
 	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
 	$(STRIP) $@
 
+$(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MOE_MODULE_NAME) : \
+	$(OBJS_DIR)/model/qwen3_5_moe/test_qwen3_5_moe.o \
+	$(OBJS_DIR)/model/qwen3_5_moe/qwen3_5_moe.o \
+	$(OBJS_DIR)/model/qwen3_5/qwen3_5.o \
+	$(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o \
+	$(OBJS_DIR)/kv_cache.o \
+	$(OBJS_DIR)/utils/model_utils.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS) -Wl,-rpath,../lib -Wl,-rpath,lib -lgtest
+	$(STRIP) $@
+
 $(TEST_DIR)/$(TEST_GDN_MODULE_NAME) : \
 	$(OBJS_DIR)/model/qwen3_5/test_gdn.o \
 	$(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o \
@@ -507,7 +519,8 @@ $(TEST_DIR)/$(TEST_GRAPH_MODULE_NAME) : \
 $(OBJS_DIR)/search.pb.o $(OBJS_DIR)/main.o: INCLUDES := -I$(THIRD_DIR)/include/ $(INCLUDES)
 
 ifneq ($(SAIL_MODE),)
-  QWEN35_TARGETS := $(BINS) $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME)
+  QWEN35_TARGETS := $(BINS) $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) \
+                    $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MOE_MODULE_NAME) $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME)
   $(QWEN35_TARGETS): $(QWEN35_DG_LIB)
   # Run the four hgcc jobs before the main parallel build.
   ifneq ($(filter all test check-sail $(QWEN35_TARGETS),$(or $(MAKECMDGOALS),all)),)
@@ -520,7 +533,8 @@ $(QWEN35_DG_LIB): $(addprefix $(QWEN35_DG_DIR)/,build.sh generate_sail.cpp sail_
 endif
 
 ifneq ($(QWEN35_GPU_OBJ),)
-$(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) $(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME): $(QWEN35_GPU_OBJ)
+$(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MODULE_NAME) $(TEST_DIR)/$(TEST_MODEL_QWEN3_5_MOE_MODULE_NAME) \
+$(TEST_DIR)/$(TEST_RUNNER_MODULE_NAME): $(QWEN35_GPU_OBJ)
 $(OBJS_DIR)/model/qwen3_5/qwen3_5.o: Makefile $(OBJS_DIR)/.flash-attn-$(if $(FA_LIB),1,0)
 $(OBJS_DIR)/.flash-attn-$(if $(FA_LIB),1,0):
 	@mkdir -p $(@D)
@@ -563,6 +577,8 @@ endif
 endif
 
 # Shared cache and model declarations are used across directory boundaries.
+$(OBJS_DIR)/model/qwen3_5_moe/qwen3_5_moe.o $(OBJS_DIR)/model/qwen3_5_moe/test_qwen3_5_moe.o: \
+	model/qwen3_5_moe/qwen3_5_moe.h model/qwen3_5/qwen3_5.h model/model.h utils/model_utils.h
 $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o $(OBJS_DIR)/model/qwen3_5/qwen3_5.o: model/qwen3_5/qwen3_5.h model/qwen3_5/qwen3_5_utils.h kv_cache.h model/model.h
 $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o: utils/model_utils.h token/core_bpe.h token/tiktoken.h token/qwen_token.h
 $(OBJS_DIR)/model/qwen3_5/test_gdn.o $(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o: model/qwen3_5/qwen3_5_utils.h
@@ -608,6 +624,7 @@ endif
 	rm -f $(OBJS_DIR)/utils/test_model_utils.o
 	rm -f $(OBJS_DIR)/model/qwen3/test_qwen3.o
 	rm -f $(OBJS_DIR)/model/qwen3_5/test_qwen3_5.o $(OBJS_DIR)/model/qwen3_5/qwen3_5.o
+	rm -f $(OBJS_DIR)/model/qwen3_5_moe/test_qwen3_5_moe.o $(OBJS_DIR)/model/qwen3_5_moe/qwen3_5_moe.o
 	rm -f $(OBJS_DIR)/model/qwen3_5/test_gdn.o $(OBJS_DIR)/model/qwen3_5/qwen3_5_utils.o
 	rm -f $(OBJS_DIR)/test_runner.o $(OBJS_DIR)/test_kv_cache.o $(OBJS_DIR)/test_graph.o
 	rm -rf rpc_data

@@ -6,7 +6,8 @@ CUR_DIR=$(dirname "$CUR_FILE")
 ROOT=$(readlink -f "$CUR_DIR/../../../..")
 DST=$ROOT/${PLATFORM}/local/torch/sail
 BUILD=$ROOT/build/torch/sail
-export MAX_JOBS=4 CMAKE_BUILD_PARALLEL_LEVEL=4
+export MAX_JOBS=${MAX_JOBS:-4}
+export CMAKE_BUILD_PARALLEL_LEVEL=$MAX_JOBS
 
 export PPU_SDK=${PPU_SDK:-/usr/local/PPU_SDK}
 export PATH=$PPU_SDK/bin:$PATH
@@ -20,6 +21,9 @@ unset TORCH_CUDA_ARCH_LIST
 
 mkdir -p "$BUILD"
 cd "$CUR_DIR/pkg"
+if [ ! -f third_party/ideep/mkl-dnn/CMakeLists.txt ]; then
+  git submodule update --init --recursive third_party/ideep
+fi
 "${PYTHON:-python3}" setup.py sailify
 cd "$BUILD"
 # 只修改转换后的源码，关闭 Kineto 后仍需要 ActivityType.h。
@@ -38,12 +42,14 @@ cmake -S converted -B build -G Ninja \
   -DBUILD_SHARED_LIBS=OFF -DBUILD_PYTHON=OFF -DBUILD_TEST=OFF -DBUILD_BINARY=OFF -DBUILD_LAZY_CUDA_LINALG=OFF \
   -DUSE_DISTRIBUTED=OFF -DUSE_NUMPY=OFF -DUSE_KINETO=OFF -DUSE_GLOG=OFF -DUSE_ITT=OFF -DUSE_PCH=ON \
   -DUSE_FBGEMM=OFF -DUSE_NNPACK=OFF -DUSE_PYTORCH_QNNPACK=OFF -DUSE_XNNPACK=OFF \
-  -DUSE_MKL=OFF -DUSE_MKLDNN=OFF -DBLAS=OpenBLAS -DBUILD_CUSTOM_PROTOBUF=ON \
+  -DUSE_MKL=OFF -DUSE_MKLDNN=ON -DBLAS=OpenBLAS -DBUILD_CUSTOM_PROTOBUF=ON \
   -DUSE_FLASH_ATTENTION=OFF -DUSE_MEM_EFF_ATTENTION=OFF -DUSE_CUDNN=OFF -DUSE_MAGMA=OFF \
   -DUSE_CUSPARSELT=OFF -DUSE_CUDSS=OFF -DUSE_CUFILE=OFF -DUSE_CUSOLVER=OFF
-cmake --build build --parallel 4 --target onnx install
+grep -q '^#define AT_MKLDNN_ENABLED() 1' converted/aten/src/ATen/Config.h
+cmake --build build --parallel "$MAX_JOBS" --target onnx install
 cp -r converted/.ppu_compat "$DST/include/"
 cp build/lib/*.a "$DST/lib/"
+test -s "$DST/lib/libdnnl.a"
 
 # 同时重命名全局符号和本地 COMDAT 组签名 (n)，避免链接器合并两版 protobuf 的析构函数。
 nm --defined-only build/lib/libprotobuf.a |

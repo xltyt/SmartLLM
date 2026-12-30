@@ -39,7 +39,11 @@ else
 endif
 endif
 ifneq ($(filter sail ppu,$(MODE)),)
-	@if [ ! -f ../../$(PLATFORM)/local/torch/sail/lib/libtorch_cuda.a ]; then cd torch/sail && PLATFORM=$(PLATFORM) bash build.sh; fi
+	@if [ ! -s ../../$(PLATFORM)/local/torch/sail/lib/libtorch_cuda.a ] || \
+	    [ ! -s ../../$(PLATFORM)/local/torch/sail/lib/libdnnl.a ] || \
+	    ! grep -qs '^#define AT_MKLDNN_ENABLED() 1' ../../$(PLATFORM)/local/torch/sail/include/ATen/Config.h; then \
+	  cd torch/sail && PLATFORM=$(PLATFORM) bash build.sh; \
+	fi
 	@if [ ! -f ../../$(PLATFORM)/local/deepgemm/sail/include/deep_gemm/impls/bf16_gemm_cute_free.cuh ]; then cd deepgemm/sail && PLATFORM=$(PLATFORM) bash build.sh; fi
 	@if [ ! -f ../../$(PLATFORM)/local/flash-attention/sail/lib/libfa3_sail.a ]; then cd flash-attention/sail && PLATFORM=$(PLATFORM) bash build.sh; fi
 	@if [ ! -f ../../$(PLATFORM)/local/pla/sail/lib/libpla_sail.a ]; then cd pla && PLATFORM=$(PLATFORM) bash build.sh; fi

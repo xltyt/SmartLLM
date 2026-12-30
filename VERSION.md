@@ -57,7 +57,7 @@
 | 2026-12-11 | tp服务0.6(argmax放到graph中,仅rank 0返回并复制token) |
 | 2026-12-14 | 将qwen3支持抽象为统一接口,便于支持其他模型 |
 | 2026-12-14 | Tokenizer支持qwen3.8 |
-| 2026-12-16 | qwen3.8: emb, input_layernorm/gdn(layer0) |
+| 2026-12-16 | Qwen3.8-27B: emb, input_layernorm/gdn(layer0) |
 |            | 支持hip版torch |
 |            | 支持mac版torch(cpu) |
 | 2026-12-16 | qwen3.8: self attn(layer0) |
@@ -91,3 +91,4 @@
 | 2026-12-25 | qwen3.8: qkvzab融合(ppu) |
 | 2026-12-25 | qwen3.8: Add+RMSNorm改为__restrict__(ppu) |
 | 2026-12-25 | 输出返回不在推理线程中执行 |
+| 2026-12-30 | Qwen3.6-35B-A3B: 加载+router |
